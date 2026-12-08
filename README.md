@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="build/banner.png" width="720" alt="LetsTune">
+</p>
+
 # LetsTune для Windows
 
 **LetsTune** — клиент для Windows, который подключает ваш компьютер к серверам LetsTune через защищённый туннель.
@@ -103,4 +107,12 @@
 
 GPL-3.0. Подробности — в файле [LICENSE](LICENSE).
 
-Проект основан на открытом ПО: VBridge, WireGuardKitGo/amneziawg, wireguard-go, CSQTT (upstream `pkg/csqtt25`), Wintun.
+Проект основан на открытом ПО:
+
+- [VBridge](https://github.com/prodject/VBridge) — клиент и серверная часть
+- [amneziawg-apple / WireGuardKitGo](https://github.com/amnezia-vpn/amneziawg-apple) — WireGuard/AmneziaWG-ядро
+- [wireguard-go](https://github.com/WireGuard/wireguard-go) — WireGuard для userspace
+- [CSQTT](https://github.com/amurcanov/csqtt) — протокол CSQTT 2.5 (upstream `pkg/csqtt25`)
+- [Wintun](https://www.wintun.net/) — сетевой драйвер Windows
+- [pion/turn](https://github.com/pion/turn) — TURN-клиент
+- [vk-turn-proxy](https://github.com/anton48/vk-turn-proxy) — SRTP-сервер
