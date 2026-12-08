@@ -1,7 +1,7 @@
 {
   "name": "letstune",
   "version": "1.0.0",
-  "description": "LetsTune вЂ” Windows fork of VBridge, network bridge (WDTT/CSQTT/SRTP) with VK/DION",
+  "description": "LetsTune for Windows: VPN client (CSQTT / SRTP via DION)",
   "main": "./out/main/index.js",
   "author": "VBridge Desktop contributors",
   "license": "GPL-3.0",
