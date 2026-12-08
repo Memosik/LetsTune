@@ -1,0 +1,16 @@
+node_modules/
+dist/
+out/
+reference/
+*.zip
+wintun-tmp/
+electron.zip
+wintun.zip
+
+# Go
+tools/
+engine/bin/vbridge-engine.exe
+engine/core/bin/
+
+# Electron
+*.tsbuildinfo

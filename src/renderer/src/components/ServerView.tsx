@@ -1,0 +1,528 @@
+import { useEffect, useRef, useState } from 'react'
+import type { ServerConfig, SrtpClient } from '../../../shared/types'
+import { api } from '../api'
+import type { Toast } from '../App'
+import { IconClose, IconCopy, IconEye, IconEyeOff, IconPlus, IconRefresh, IconServer, IconTrash } from './icons'
+
+type ServerType = ServerConfig['type']
+
+const blankServer = (): ServerConfig => ({
+  id: '', name: '', host: '', sshPort: 22, sshUser: 'root', sshPassword: '',
+  type: 'csqtt', tunnelPort: 46000, webPort: 46002, webUser: '', webPassword: '',
+  dns: '1.1.1.1', arch: 'amd64'
+})
+
+const blankClient = (): SrtpClient => ({
+  id: '', label: '', address: '', public_key: '', created_at: 0, config: ''
+})
+
+export default function ServerView({ notify }: { notify: (t: string, d?: string, k?: Toast['kind']) => void }) {
+  const [servers, setServers] = useState<ServerConfig[]>([])
+  const [selected, setSelected] = useState<string | null>(null)
+  const [editing, setEditing] = useState<ServerConfig | null>(null)
+  const [clientEdit, setClientEdit] = useState<SrtpClient | null>(null)
+  const [panelOpen, setPanelOpen] = useState(false)
+  const [panelLogin, setPanelLogin] = useState('')
+  const [panelPassword, setPanelPassword] = useState('')
+  const [showPanelPass, setShowPanelPass] = useState(false)
+  const [clientKind, setClientKind] = useState<'srtp' | 'csqtt'>('srtp')
+  const [clients, setClients] = useState<SrtpClient[]>([])
+  const [live, setLive] = useState<{ installed: boolean; clients: number; error?: string } | null>(null)
+  const [ports, setPorts] = useState<{ srtp: number; csqtt: number; srtpState?: string; csqttState?: string } | null>(null)
+  const [tab, setTab] = useState<'status' | 'clients' | 'deploy'>('status')
+  const [busy, setBusy] = useState(false)
+  const [deployLog, setDeployLog] = useState<string[]>([])
+  const consoleRef = useRef<HTMLDivElement | null>(null)
+
+  // Live install console: the engine streams every deploy output line.
+  useEffect(() => api.onEvent('log', payload => {
+    const l = payload as { tag?: string; message?: string }
+    if (l.tag === 'deploy') setDeployLog(prev => [...prev.slice(-400), l.message ?? ''])
+  }), [])
+  useEffect(() => {
+    if (consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight
+  }, [deployLog])
+
+  const refresh = async () => {
+    try {
+      const list = await api.listServers()
+      setServers(list)
+      if (!selected && list.length) setSelected(list[0].id)
+    } catch (e) { notify('Не удалось загрузить серверы', String(e), 'err') }
+  }
+  useEffect(() => { refresh() }, [])
+
+  const current = servers.find(s => s.id === selected)
+
+  // Keep the VPN port consistent with the server type: CSQTT → 46000,
+  // SRTP/existing → 57000 (only when the field still holds the other default).
+  const withTypePort = (s: ServerConfig, type: ServerType): ServerConfig => {
+    let tunnelPort = s.tunnelPort
+    if ((type === 'srtp' || type === 'existing') && (tunnelPort === undefined || tunnelPort === 46000)) tunnelPort = 57000
+    if (type === 'csqtt' && (tunnelPort === undefined || tunnelPort === 57000)) tunnelPort = 46000
+    return { ...s, type, tunnelPort }
+  }
+
+  const admin = (action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info', extra: Record<string, unknown> = {}) => {
+    if (!current) throw new Error('Сервер не выбран')
+    return api.srtpAdmin({
+      action, host: current.host, port: current.sshPort,
+      user: current.sshUser || 'root', password: current.sshPassword ?? '', ...extra
+    })
+  }
+
+  const [reloadKey, setReloadKey] = useState(0)
+
+  // One SSH round-trip per server selection (not per tab switch): clients,
+  // ports and service states together.
+  useEffect(() => {
+    if (!current) { setLive(null); setPorts(null); setClients([]); return }
+    let cancelled = false
+    setLive(null)
+    setPorts(null)
+    admin('info')
+      .then(r => {
+        if (cancelled) return
+        setLive({ installed: true, clients: (r.clients ?? []).length })
+        setPorts({ srtp: r.srtp_port ?? 0, csqtt: r.csqtt_port ?? 0, srtpState: r.srtp_state, csqttState: r.csqtt_state })
+        setClients(r.clients ?? [])
+      })
+      .catch(e => { if (!cancelled) setLive({ installed: false, clients: 0, error: String(e) }) })
+    return () => { cancelled = true }
+  }, [selected, servers, reloadKey])
+
+  const tuneServer = async () => {
+    if (!current) return
+    setBusy(true)
+    try {
+      const r = await admin('tune')
+      notify('Тюнинг SRTP применён', r.message, 'ok')
+    } catch (e) { notify('Ошибка тюнинга', String(e), 'err') }
+    finally { setBusy(false) }
+  }
+
+  const saveServer = async () => {
+    if (!editing) return
+    if (!editing.host || !editing.name) { notify('Укажите имя и хост', undefined, 'err'); return }
+    try {
+      await api.saveServer(editing); setEditing(null); await refresh(); notify('Сервер сохранён', editing.name, 'ok')
+    } catch (e) { notify('Не удалось сохранить сервер', String(e), 'err') }
+  }
+
+  const deploy = async (reinstall = false) => {
+    if (!current) return
+    let target = current
+    // CSQTT needs panel credentials at install time; fill and persist defaults.
+    if (current.type === 'csqtt' && (!current.webUser || !current.webPassword)) {
+      target = {
+        ...current,
+        webUser: current.webUser || 'admin',
+        webPassword: current.webPassword || Math.random().toString(36).slice(2, 14)
+      }
+      await api.saveServer(target)
+    }
+    setBusy(true)
+    setDeployLog([])
+    try {
+      await api.deployServer(target.id, reinstall)
+      notify(reinstall ? 'Сервер переустановлен' : 'Сервер развёрнут', target.name, 'ok')
+      await refresh()
+      if (target.type === 'csqtt') {
+        // Show the panel address and credentials right away.
+        setPanelLogin(target.webUser ?? '')
+        setPanelPassword(target.webPassword ?? '')
+        setPanelOpen(true)
+      } else {
+        // The installer writes the unit without our flags and does not touch
+        // the OS, so apply the tuning automatically right after install.
+        try {
+          await admin('tune')
+          notify('Тюнинг SRTP применён', 'Буферы, флаги сервиса и ротация лога.', 'ok')
+        } catch (e) { notify('Тюнинг не применился', String(e), 'err') }
+      }
+    } catch (e) { notify('Ошибка развёртывания', String(e), 'err') }
+    finally { setBusy(false) }
+  }
+
+  const saveClient = async () => {
+    if (!clientEdit || !current) return
+    try {
+      const res = await admin('create', { label: clientEdit.label })
+      setClients(res.clients ?? [])
+      setClientEdit(null)
+      notify('Клиент создан', clientEdit.label, 'ok')
+    } catch (e) { notify('Не удалось создать клиента', String(e), 'err') }
+  }
+
+  const delClient = async (c: SrtpClient) => {
+    if (!current || !confirm(`Удалить клиента «${c.label}»? Он будет удалён и на сервере — устройство потеряет доступ.`)) return
+    try {
+      const res = await admin('delete', { clientId: c.id })
+      setClients(res.clients ?? [])
+      notify('Клиент удалён', c.label, 'ok')
+    } catch (e) { notify('Не удалось удалить клиента', String(e), 'err') }
+  }
+
+  const copyClientConfig = async (c: SrtpClient) => {
+    await navigator.clipboard.writeText(c.config)
+    notify('WG-конфиг скопирован', c.label, 'ok')
+  }
+
+  const copyLink = async (c: SrtpClient) => {
+    if (!current) return
+    // Ask the server for its real listening port instead of trusting the
+    // saved value (a CSQTT port in an SRTP profile silently breaks the link).
+    let port = current.type === 'csqtt' ? (current.tunnelPort || 46000) : (current.tunnelPort || 57000)
+    try {
+      const detected = await admin('detect')
+      const real = current.type === 'csqtt' ? detected.csqtt_port : detected.srtp_port
+      if (real && real > 0) port = real
+    } catch { /* keep the saved port */ }
+    const json = {
+      name: c.label, mode: 'srtp', turn: 'dion:auto', useDION: true,
+      peer: `${current.host}:${port}`,
+      listen: '127.0.0.1:9000', n: 30, udp: true, wg: c.config
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify(json))
+    let bin = ''
+    for (const b of bytes) bin += String.fromCharCode(b)
+    await navigator.clipboard.writeText('vbridge://' + btoa(bin))
+    notify('Ссылка vbridge:// скопирована', `${c.label} · ${current.host}:${port}`, 'ok')
+  }
+
+  const openPanel = () => {
+    if (!current) return
+    setPanelLogin(current.webUser ?? '')
+    setPanelPassword(current.webPassword ?? '')
+    setPanelOpen(true)
+  }
+
+  const savePanel = async () => {
+    if (!current) return
+    try {
+      // Apply on the server too (the panel reads csqtt.env), not just locally.
+      if (current.type === 'csqtt' || current.type === 'existing') {
+        try {
+          await admin('panel', { webUser: panelLogin, webPassword: panelPassword })
+        } catch (e) {
+          if (!panelLogin || !panelPassword) throw e
+          notify('Панель на сервере не обновлена', String(e), 'err')
+        }
+      }
+      await api.saveServer({ ...current, webUser: panelLogin, webPassword: panelPassword })
+      await refresh()
+      setPanelOpen(false)
+      notify('Доступ к панели сохранён', undefined, 'ok')
+    } catch (e) { notify('Не удалось сохранить', String(e), 'err') }
+  }
+
+  const copyText = async (text: string, what: string) => {
+    await navigator.clipboard.writeText(text)
+    notify(`${what} скопирован`, undefined, 'ok')
+  }
+
+  const cfield = (key: keyof ServerConfig, label: string, mono = false, type = 'text') => (
+    <div className="field" key={key}>
+      <label>{label}</label>
+      <input className={'input' + (mono ? ' mono' : '')} type={type} value={String(editing?.[key] ?? '')}
+        onChange={e => setEditing(prev => prev
+          ? { ...prev, [key]: type === 'number' ? Number(e.target.value) || 0 : e.target.value }
+          : prev)} />
+    </div>
+  )
+
+  return (
+    <>
+      <div className="section-head">
+        <div><h1 className="view-title">Сервер</h1><div className="view-desc">Развёртывание и управление клиентами на вашем VPS</div></div>
+        <div className="flex">
+          <button className="btn btn-sm" onClick={refresh}><IconRefresh size={15} />Обновить</button>
+          <button className="btn btn-primary" onClick={() => setEditing(blankServer())}><IconPlus size={16} />Добавить сервер</button>
+        </div>
+      </div>
+
+      <div className="grid-2" style={{ gridTemplateColumns: '300px minmax(0, 1fr)' }}>
+        <section className="card card-pad">
+          <div className="card-title">Серверы</div>
+          <p className="card-sub">Настройки подключения по SSH</p>
+          <div className="list">
+            {servers.map(s => (
+              <div key={s.id} className={'list-item' + (selected === s.id ? ' selected' : '')}
+                onClick={() => setSelected(s.id)} style={{ cursor: 'pointer' }}>
+                <div className="item-icon"><IconServer size={17} /></div>
+                <div className="item-main">
+                  <div className="item-name">{s.name}</div>
+                  <div className="item-meta">{s.host}:{s.sshPort}</div>
+                </div>
+              </div>
+            ))}
+            {servers.length === 0 && <div className="hint">Нет добавленных серверов.</div>}
+          </div>
+        </section>
+
+        <section className="card card-pad">
+          {!current ? (
+            <div className="empty"><IconServer size={36} />
+              <div className="empty-title">Выберите сервер</div>
+              <div className="empty-desc">Добавьте VPS с CSQTT или SRTP, чтобы управлять клиентами и развёртыванием.</div>
+            </div>
+          ) : (
+            <>
+              <div className="section-head">
+                <div>
+                  <div className="card-title">{current.name}</div>
+                  <div className="hint mono">{current.host}:{current.sshPort} · {current.type}</div>
+                </div>
+                <div className="flex">
+                  <button className="icon-btn" onClick={() => setEditing({ ...current })} title="Изменить">✎</button>
+                  <button className="icon-btn danger" onClick={async () => {
+                    if (!confirm('Удалить сервер из списка?')) return
+                    await api.deleteServer(current.id); setSelected(null); await refresh()
+                  }} title="Удалить"><IconTrash size={15} /></button>
+                </div>
+              </div>
+              <div className="tabs">
+                {([['status', 'Состояние'], ['clients', 'Клиенты'], ['deploy', 'Развёртывание']] as const).map(([id, label]) =>
+                  <button key={id} className={'tab' + (tab === id ? ' active' : '')} onClick={() => setTab(id)}>{label}</button>)}
+              </div>
+
+              {tab === 'status' && (
+                <>
+                  <div className="stat-grid">
+                    <div className="stat"><div className="stat-label">SRTP</div>
+                      <div className={'stat-value ' + (live?.installed ? 'text-green' : 'text-red')}>
+                        {live == null ? '…' : live.installed ? 'установлен' : 'не отвечает'}</div>
+                      <div className="stat-foot">{ports?.srtp ? `UDP ${ports.srtp}` : ports?.srtpState ? `сервис: ${ports.srtpState}` : 'порт не найден'}</div></div>
+                    <div className="stat"><div className="stat-label">CSQTT</div>
+                      <div className={'stat-value ' + (ports?.csqtt ? 'text-green' : 'text-muted')}>
+                        {ports == null ? '…' : ports.csqtt ? 'установлен' : 'не найден'}</div>
+                      <div className="stat-foot">{ports?.csqtt ? `UDP ${ports.csqtt}` : ports?.csqttState ? `сервис: ${ports.csqttState}` : 'порт не найден'}</div></div>
+                    <div className="stat"><div className="stat-label">Клиентов SRTP</div>
+                      <div className="stat-value accent">{live?.installed ? live.clients : '—'}</div></div>
+                    <div className="stat"><div className="stat-label">Адрес</div>
+                      <div className="stat-value" style={{ fontSize: 13 }}>{current.host}</div></div>
+                  </div>
+                  {live && !live.installed && (
+                    <div className="hint text-red" style={{ marginTop: 10 }}>{live.error}</div>
+                  )}
+                  {live?.installed && ports && !ports.srtp && (
+                    <div className="hint text-red" style={{ marginTop: 10 }}>
+                      SRTP установлен, но сервис не слушает порт (состояние: {ports.srtpState || 'неизвестно'}).
+                      Проверьте на сервере: <span className="mono">systemctl status vbridge-srtp</span>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {tab === 'clients' && (
+                <>
+                  <div className="tabs" style={{ marginBottom: 14 }}>
+                    <button className={'tab' + (clientKind === 'srtp' ? ' active' : '')} onClick={() => setClientKind('srtp')}>Клиенты SRTP</button>
+                    <button className={'tab' + (clientKind === 'csqtt' ? ' active' : '')} onClick={() => setClientKind('csqtt')}>Клиенты CSQTT</button>
+                  </div>
+
+                  {clientKind === 'srtp' ? (
+                    <>
+                      <div className="flex" style={{ marginBottom: 12 }}>
+                        <span className="hint">Устройства SRTP: у каждого свой ключ и IP</span><div className="spacer" />
+                        <button className="btn btn-sm" onClick={() => setReloadKey(k => k + 1)}><IconRefresh size={14} /></button>
+                        <button className="btn btn-sm" onClick={() => setClientEdit(blankClient())}>
+                          <IconPlus size={15} />Создать клиента</button>
+                      </div>
+                      <div className="list">
+                        {clients.map(c => (
+                          <div className="list-item" key={c.id}>
+                            <div className="item-icon" style={{ color: 'var(--green)' }}>●</div>
+                            <div className="item-main">
+                              <div className="item-name">{c.label}</div>
+                              <div className="item-meta">{c.address} · {c.public_key.slice(0, 16)}…</div>
+                            </div>
+                            <button className="btn btn-sm" onClick={() => copyLink(c)} title="Скопировать ссылку vbridge://">Ссылка</button>
+                            <button className="icon-btn" title="Скопировать WG-конфиг" onClick={() => copyClientConfig(c)}><IconCopy /></button>
+                            <button className="icon-btn danger" onClick={() => delClient(c)}><IconTrash /></button>
+                          </div>
+                        ))}
+                        {clients.length === 0 && <div className="hint">Клиентов нет.</div>}
+                      </div>
+                      <div className="hint" style={{ marginTop: 10 }}>
+                        Чтобы подключить устройство: «Ссылка» → импорт в приложении на этом устройстве.
+                        Конфиг копируйте, только если импорт ссылки недоступен.
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="hint" style={{ marginBottom: 12, lineHeight: 1.7 }}>
+                        Клиенты CSQTT управляются в веб-панели самого сервера. Открой её здесь (вход по логину и паролю) и создавай/удаляй клиентов там.
+                      </div>
+                      {(() => {
+                        const url = `https://${current.host}:${current.webPort || 46002}`
+                        return (
+                          <>
+                            <div className="field"><label>Адрес панели CSQTT</label>
+                              <div className="flex">
+                                <input className="input mono" readOnly value={url} />
+                                <button className="btn btn-sm" onClick={() => api.openPanel(url)}>Открыть панель</button>
+                                <button className="btn btn-sm" onClick={() => copyText(url, 'Адрес')}>Копировать</button>
+                              </div>
+                            </div>
+                            <div className="row">
+                              <div className="field"><label>Логин панели</label>
+                                <input className="input mono" readOnly value={current.webUser || '—'} /></div>
+                              <div className="field"><label>Пароль панели</label>
+                                <div className="flex">
+                                  <input className="input mono" readOnly type={showPanelPass ? 'text' : 'password'} value={current.webPassword || '—'} />
+                                  <button className="icon-btn" title={showPanelPass ? 'Скрыть' : 'Показать'}
+                                    onClick={() => setShowPanelPass(v => !v)}>
+                                    {showPanelPass ? <IconEyeOff /> : <IconEye />}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                            <button className="btn btn-sm" onClick={openPanel}>Изменить доступ к панели</button>
+                          </>
+                        )
+                      })()}
+                    </>
+                  )}
+                </>
+              )}
+
+              {tab === 'deploy' && (
+                <>
+                  <div className="field">
+                    <label>Тип сервера</label>
+                    <select className="select" value={current.type}
+                      onChange={async e => {
+                        const type = e.target.value as ServerType
+                        await api.saveServer({ ...current, type }); await refresh()
+                      }}>
+                      <option value="csqtt">CSQTT 2.5</option>
+                      <option value="srtp">SRTP</option>
+                      <option value="existing">Уже установлен (ничего не ставить)</option>
+                    </select>
+                  </div>
+                  <p className="card-sub">
+                    Развёртывание по SSH. Порты туннеля и веб-панели должны отличаться от SSH.
+                    Перед установкой сохраняется резервная копия базы и ключей.
+                  </p>
+                  <div className="flex">
+                    {current.type !== 'existing' ? (
+                      <>
+                        <button className="btn btn-primary" disabled={busy} onClick={() => deploy(false)}>
+                          {busy ? 'Работает…' : 'Развернуть / обновить с сохранением'}</button>
+                        <button className="btn btn-danger" disabled={busy} onClick={() => deploy(true)}>Переустановить</button>
+                      </>
+                    ) : (
+                      <div className="hint">
+                        Для этого сервера установка отключена — используется то, что уже стоит на нём.
+                        Ниже можно применить тюнинг и управлять клиентами.
+                      </div>
+                    )}
+                  </div>
+                  <div className="divider" />
+                  <div className="card-title">Тюнинг SRTP</div>
+                  <p className="card-sub">
+                    UDP-буферы ядра, флаги сервиса (uplink-reseq, downlink-small-conns, keepalive) и ротация лога.
+                    Применять после каждой переустановки SRTP.
+                  </p>
+                  <button className="btn" disabled={busy} onClick={tuneServer}>Применить тюнинг SRTP</button>
+                  <div className="deploy-console mono" ref={consoleRef}>
+                    {deployLog.length === 0
+                      ? <span className="hint">Консоль установки: здесь появится вывод процесса на сервере.</span>
+                      : deployLog.map((line, i) => <div key={i}>{line}</div>)}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+
+      {editing && (
+        <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setEditing(null) }}>
+          <div className="modal">
+            <div className="modal-head"><div className="modal-title">{editing.id ? 'Изменить сервер' : 'Новый сервер'}</div>
+              <button className="icon-btn" onClick={() => setEditing(null)}><IconClose /></button></div>
+            <div className="row">{cfield('name', 'Название')}{cfield('host', 'Хост / IP', true)}</div>
+            <div className="row">{cfield('sshUser', 'SSH пользователь')}{cfield('sshPort', 'SSH порт', true, 'number')}</div>
+            {cfield('sshPassword', 'SSH пароль', false, 'password')}
+            <div className="field"><label>Тип</label>
+              <select className="select" value={editing.type}
+                onChange={e => setEditing(withTypePort(editing, e.target.value as ServerType))}>
+                <option value="csqtt">CSQTT 2.5</option><option value="srtp">SRTP</option>
+                <option value="existing">Уже установлен (ничего не ставить)</option>
+              </select></div>
+            <div className="row">{cfield('tunnelPort', 'Порт туннеля', true, 'number')}
+              {editing.type === 'csqtt' && cfield('webPort', 'Порт веб-панели', true, 'number')}</div>
+            {editing.type === 'csqtt' && (
+              <div className="hint" style={{ marginBottom: 12 }}>
+                Логин и пароль веб-панели можно ввести позже — кнопкой «Панель» у добавленного сервера.
+              </div>
+            )}
+            <div className="row">{cfield('dns', 'IPv4 DNS', true)}{cfield('arch', 'Архитектура', true)}</div>
+            <div className="modal-foot"><button className="btn" onClick={() => setEditing(null)}>Отмена</button>
+              <button className="btn btn-primary" onClick={saveServer}>Сохранить</button></div>
+          </div>
+        </div>
+      )}
+
+      {clientEdit && (
+        <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setClientEdit(null) }}>
+          <div className="modal">
+            <div className="modal-head"><div className="modal-title">Новый клиент</div>
+              <button className="icon-btn" onClick={() => setClientEdit(null)}><IconClose /></button></div>
+            <p className="card-sub">Сервер выдаст клиенту свой ключ WireGuard и свободный IP.</p>
+            <div className="field"><label>Имя устройства</label>
+              <input className="input" placeholder="Phone" value={clientEdit.label}
+                onChange={e => setClientEdit({ ...clientEdit, label: e.target.value })} /></div>
+            <div className="modal-foot"><button className="btn" onClick={() => setClientEdit(null)}>Отмена</button>
+              <button className="btn btn-primary" onClick={saveClient} disabled={!clientEdit.label.trim()}>Создать</button></div>
+          </div>
+        </div>
+      )}
+      {panelOpen && current && (
+        <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setPanelOpen(false) }}>
+          <div className="modal">
+            <div className="modal-head"><div className="modal-title">Веб-панель CSQTT</div>
+              <button className="icon-btn" onClick={() => setPanelOpen(false)}><IconClose /></button></div>
+            <p className="card-sub">Админка CSQTT-сервера. Для SRTP панели нет — там управление по SSH.</p>
+            {(() => {
+              const url = `https://${current.host}:${current.webPort || 46002}`
+              return (
+                <>
+                  <div className="field"><label>Адрес панели</label>
+                    <div className="flex">
+                      <input className="input mono" readOnly value={url} />
+                      <button className="btn btn-sm" onClick={() => api.openExternal(url)}>Открыть</button>
+                      <button className="btn btn-sm" onClick={() => copyText(url, 'Адрес')}>Копировать</button>
+                    </div>
+                  </div>
+                  <div className="hint" style={{ marginBottom: 14 }}>
+                    Панель работает по HTTPS с самоподписанным сертификатом — браузер может предупредить, это нормально.
+                  </div>
+                </>
+              )
+            })()}
+            <div className="field"><label>Логин</label>
+              <input className="input" value={panelLogin} onChange={e => setPanelLogin(e.target.value)} />
+            </div>
+            <div className="field"><label>Пароль</label>
+              <div className="flex">
+                <input className="input" type={showPanelPass ? 'text' : 'password'} value={panelPassword}
+                  onChange={e => setPanelPassword(e.target.value)} />
+                <button className="icon-btn" title={showPanelPass ? 'Скрыть' : 'Показать'}
+                  onClick={() => setShowPanelPass(v => !v)}>
+                  {showPanelPass ? <IconEyeOff /> : <IconEye />}
+                </button>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setPanelOpen(false)}>Закрыть</button>
+              <button className="btn btn-primary" onClick={savePanel}>Сохранить</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}

@@ -1,0 +1,103 @@
+{
+  "name": "letstune",
+  "version": "1.0.0",
+  "description": "LetsTune вЂ” Windows fork of VBridge, network bridge (WDTT/CSQTT/SRTP) with VK/DION",
+  "main": "./out/main/index.js",
+  "author": "VBridge Desktop contributors",
+  "license": "GPL-3.0",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "dist": "electron-vite build && electron-builder --win portable",
+    "dist:portable": "electron-vite build && electron-builder --win portable",
+    "dist:installer": "electron-vite build && electron-builder --win nsis"
+  },
+  "dependencies": {
+    "@electron-toolkit/utils": "^4.0.0",
+    "electron-store": "^8.2.0"
+  },
+  "devDependencies": {
+    "@electron-toolkit/tsconfig": "^2.0.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.0",
+    "electron-vite": "^4.0.0",
+    "playwright": "^1.65.2",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.0",
+    "vite": "^7.0.0"
+  },
+  "build": {
+    "appId": "com.letstune.desktop",
+    "productName": "LetsTune",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "engine/bin",
+        "to": "engine/bin",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "engine/assets",
+        "to": "engine/assets",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/tray.png",
+        "to": "tray.png"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "LetsTune-${version}-${arch}.${ext}",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "LetsTune",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "artifactName": "LetsTune-${version}-portable.exe",
+      "unpackDirName": "LetsTune"
+    }
+  }
+}

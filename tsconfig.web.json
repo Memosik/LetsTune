@@ -1,0 +1,9 @@
+{
+  "extends": "@electron-toolkit/tsconfig/tsconfig.web.json",
+  "include": ["src/renderer/src/**/*", "src/shared/**/*"],
+  "compilerOptions": {
+    "outDir": "out/ts",
+    "jsx": "react-jsx",
+    "types": ["node"]
+  }
+}
