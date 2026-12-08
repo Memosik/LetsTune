@@ -3,7 +3,7 @@ import { warn } from './logger'
 
 // Repository used for update checks. Change it when the public repo exists.
 export const UPDATE_REPO = 'letstune/letstune'
-export const TELEGRAM_URL = 'https://t.me/letstune'
+export const TELEGRAM_URL = 'https://t.me/lets_tune'
 
 export function versionNewer(latest: string, current: string): boolean {
   const a = latest.replace(/^v/, '').split('.').map(n => Number(n.replace(/\D.*/, '')) || 0)

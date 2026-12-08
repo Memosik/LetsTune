@@ -26,9 +26,15 @@ export default function SettingsView({ notify }: { notify: (t: string, d?: strin
 
   const toggle = (key: keyof AppSettings) => setSettings(s => ({ ...s, [key]: !s[key] }))
 
-  const setTheme = (theme: 'dark' | 'light') => {
+  const setTheme = async (theme: 'dark' | 'light') => {
     setSettings(s => ({ ...s, theme }))
     document.documentElement.dataset.theme = theme
+    // Persist immediately: the window theme changes at once, so the stored
+    // value must not lag behind until "Сохранить".
+    try {
+      const current = await api.getSettings()
+      await api.saveSettings({ ...current, theme })
+    } catch { /* keep the visual change */ }
   }
 
   return (

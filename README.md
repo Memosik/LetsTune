@@ -52,4 +52,4 @@ GPL-3.0. См. [LICENSE](LICENSE).
 
 ## Сообщество
 
-Telegram-канал: https://t.me/letstune
+Telegram-канал: https://t.me/lets_tune

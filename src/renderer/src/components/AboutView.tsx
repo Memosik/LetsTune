@@ -3,7 +3,7 @@ import { api } from '../api'
 import type { Toast } from '../App'
 import { IconGlobe, IconRefresh } from './icons'
 
-const TG_URL = 'https://t.me/letstune'
+const TG_URL = 'https://t.me/lets_tune'
 
 export default function AboutView({ notify }: { notify: (t: string, d?: string, k?: Toast['kind']) => void }) {
   const [checking, setChecking] = useState(false)
@@ -61,7 +61,7 @@ export default function AboutView({ notify }: { notify: (t: string, d?: string, 
               <div className="item-icon"><IconGlobe size={17} /></div>
               <div className="item-main">
                 <div className="item-name">Telegram-канал LetsTune</div>
-                <div className="item-meta">t.me/letstune</div>
+                <div className="item-meta">t.me/lets_tune</div>
               </div>
             </button>
             <button className="list-item" style={{ textAlign: 'left', cursor: 'pointer' }}

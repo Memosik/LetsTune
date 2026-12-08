@@ -112,7 +112,15 @@ export function registerIpc(onTray: () => void) {
     if (!getAuth().dion.record) {
       throw new Error('Для подключения войдите в DION на вкладке «Авторизация».')
     }
-    await engine.connect(toEngineConfig(profile, getAuth(), getSettings()))
+    try {
+      await engine.connect(toEngineConfig(profile, getAuth(), getSettings()))
+    } catch (e) {
+      const msg = String(e)
+      if (msg.includes('DION: sign in')) {
+        throw new Error('Сессия DION истекла или уже использована на другом устройстве. Войдите заново: «Авторизация» → «Войти повторно».')
+      }
+      throw e
+    }
   })
   ipcMain.handle('vpn:disconnect', (event) => {
     info('vpn', `disconnect: from=${event.senderFrame?.url ?? 'main'} stack=${new Error().stack?.split('\n').slice(1, 4).join(' | ')}`)
