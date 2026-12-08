@@ -406,3 +406,6 @@ html[data-theme='light'] .tray-hint { color: var(--muted-2); }
   color: var(--muted); white-space: pre-wrap; word-break: break-word;
 }
 .deploy-console .hint { font-family: 'IBM Plex Sans', sans-serif; font-size: 11.5px; }
+
+/* Brand mark with the LetsTune logo */
+.brand-mark img { width: 62%; height: 62%; object-fit: contain; display: block; }

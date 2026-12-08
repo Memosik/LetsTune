@@ -12,6 +12,7 @@ import AuthView from './components/AuthView'
 import SettingsView from './components/SettingsView'
 import LogView from './components/LogView'
 import AboutView from './components/AboutView'
+import logo from './assets/logo.png'
 
 type Tab = 'connection' | 'profiles' | 'server' | 'auth' | 'settings' | 'logs' | 'about'
 
@@ -91,7 +92,7 @@ export default function App() {
     <div className="app">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">LT</div>
+          <div className="brand-mark"><img src={logo} alt="LetsTune" /></div>
           <div>
             <div className="brand-name">LetsTune</div>
             <div className="brand-sub">1.0</div>

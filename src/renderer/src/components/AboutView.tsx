@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { api } from '../api'
 import type { Toast } from '../App'
 import { IconGlobe, IconRefresh } from './icons'
+import logo from '../assets/logo.png'
 
 const TG_URL = 'https://t.me/lets_tune'
 
@@ -33,7 +34,7 @@ export default function AboutView({ notify }: { notify: (t: string, d?: string, 
       <div className="grid-2">
         <section className="card card-pad">
           <div className="flex" style={{ gap: 14 }}>
-            <div className="brand-mark" style={{ width: 46, height: 46, fontSize: 17 }}>LT</div>
+            <div className="brand-mark" style={{ width: 46, height: 46 }}><img src={logo} alt="LetsTune" /></div>
             <div>
               <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: '-.3px' }}>LetsTune</div>
               <div className="hint mono">Windows · версия {version}</div>

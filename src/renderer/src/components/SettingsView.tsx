@@ -17,31 +17,27 @@ export default function SettingsView({ notify }: { notify: (t: string, d?: strin
       .catch(e => notify('Не удалось загрузить настройки', String(e), 'err'))
   }, [notify])
 
-  const save = async () => {
+  // Every change is applied and stored immediately, so leaving the tab and
+  // coming back never shows stale values.
+  const update = async (patch: Partial<AppSettings>) => {
+    setSettings(s => ({ ...s, ...patch }))
     try {
-      await api.saveSettings(settings)
-      notify('Настройки сохранены', undefined, 'ok')
+      const current = await api.getSettings()
+      await api.saveSettings({ ...current, ...patch })
     } catch (e) { notify('Не удалось сохранить настройки', String(e), 'err') }
   }
 
-  const toggle = (key: keyof AppSettings) => setSettings(s => ({ ...s, [key]: !s[key] }))
+  const toggle = (key: 'autoStart' | 'startMinimized') => update({ [key]: !settings[key] } as Partial<AppSettings>)
 
   const setTheme = async (theme: 'dark' | 'light') => {
-    setSettings(s => ({ ...s, theme }))
     document.documentElement.dataset.theme = theme
-    // Persist immediately: the window theme changes at once, so the stored
-    // value must not lag behind until "Сохранить".
-    try {
-      const current = await api.getSettings()
-      await api.saveSettings({ ...current, theme })
-    } catch { /* keep the visual change */ }
+    await update({ theme })
   }
 
   return (
     <>
       <div className="section-head">
         <div><h1 className="view-title">Настройки</h1><div className="view-desc">Внешний вид и запуск</div></div>
-        <button className="btn btn-primary" onClick={save}>Сохранить</button>
       </div>
 
       <div className="grid-2">
