@@ -2,7 +2,7 @@ import { app, dialog, shell } from 'electron'
 import { warn } from './logger'
 
 // Repository used for update checks. Change it when the public repo exists.
-export const UPDATE_REPO = 'letstune/letstune'
+export const UPDATE_REPO = 'Memosik/LetsTune'
 export const TELEGRAM_URL = 'https://t.me/lets_tune'
 
 export function versionNewer(latest: string, current: string): boolean {
