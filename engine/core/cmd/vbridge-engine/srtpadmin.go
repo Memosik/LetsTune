@@ -71,6 +71,10 @@ func deployScriptCommand(req srtpAdminRequest) string {
 		pre = "bash /tmp/srtp-deploy.sh uninstall >/dev/null 2>&1 || true\n"
 	}
 	payload := base64.StdEncoding.EncodeToString([]byte(deployScript))
+	port := req.PeerPort
+	if port == 0 {
+		port = 57000
+	}
 	return fmt.Sprintf(`set -e
 printf 'DPkg::Lock::Timeout "180";\n' > /tmp/lt-apt.conf
 export APT_CONFIG=/tmp/lt-apt.conf
@@ -78,6 +82,11 @@ export DEBIAN_FRONTEND=noninteractive
 # A previous interrupted apt run leaves dpkg half-configured (exit 100).
 dpkg --configure -a >/dev/null 2>&1 || true
 apt-get -f install -y -qq >/dev/null 2>&1 || true
+# Refuse to install if the SRTP port is held by something else.
+PORT=%d
+if ss -lunp 2>/dev/null | grep -q ":$PORT " && ! systemctl is-active --quiet vbridge-srtp; then
+  echo "ОШИБКА: UDP-порт $PORT уже занят другим сервисом:"; ss -lunp | grep ":$PORT "; exit 1
+fi
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
   URL='%s'; SHA='%s'
@@ -92,7 +101,7 @@ chmod +x /tmp/srtp-deploy.sh
 %s
 SRTP_PUBLIC_HOST=%s bash /tmp/srtp-deploy.sh %s
 systemctl is-active --quiet vbridge-srtp || { echo 'ERROR: vbridge-srtp не запустился после установки'; systemctl status vbridge-srtp --no-pager -l | tail -15; exit 1; }
-`, srtpReleaseArm64, srtpSHA256Arm64, srtpReleaseAmd64, srtpSHA256Amd64,
+`, port, srtpReleaseArm64, srtpSHA256Arm64, srtpReleaseAmd64, srtpSHA256Amd64,
 		payload, pre, shellQuote(req.Host), action)
 }
 
@@ -174,6 +183,12 @@ export APT_CONFIG=/tmp/lt-apt.conf
 export DEBIAN_FRONTEND=noninteractive
 dpkg --configure -a >/dev/null 2>&1 || true
 apt-get -f install -y -qq >/dev/null 2>&1 || true
+# Refuse to install if a CSQTT port is held by something else.
+for PORT in %d %d; do
+  if ss -lunp 2>/dev/null | grep -q ":$PORT " && ! systemctl is-active --quiet vbridge-csqtt; then
+    echo "ОШИБКА: порт $PORT уже занят другим сервисом:"; ss -lunp | grep ":$PORT "; exit 1
+  fi
+done
 cat > /tmp/csqtt
 chmod 700 /tmp/csqtt
 printf '%%s' '%s' | base64 -d > /tmp/vbridge-csqtt-config.json
@@ -181,7 +196,7 @@ printf '%%s' '%s' | base64 -d > /tmp/csqtt-deploy.sh
 %s
 CSQTT_BINARY_SHA256=%s bash /tmp/csqtt-deploy.sh install
 systemctl is-active --quiet vbridge-csqtt || { echo 'ERROR: vbridge-csqtt не запустился после установки'; systemctl status vbridge-csqtt --no-pager -l | tail -15; exit 1; }
-`, cfgB64, scriptB64, pre, wantSHA)
+`, peer, web, cfgB64, scriptB64, pre, wantSHA)
 	return command, binary, nil
 }
 
@@ -241,30 +256,97 @@ func runSRTPAdmin(req srtpAdminRequest) (json.RawMessage, error) {
 		}
 		command = requireTool + fmt.Sprintf("%s delete %s", clientTool, shellQuote(req.ClientID))
 	case "info":
-		// One SSH round-trip for everything the server card shows: clients,
-		// listening ports and service states.
+		// One SSH round-trip for everything the server card shows. Presence is
+		// decided by the installed files/services, ports are read from the
+		// server's own configuration (they exist even when a service is down).
 		command = `python3 - <<'PY'
-import json, subprocess
+import json, os, re, subprocess
 def run(cmd):
     try:
         return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15).stdout
     except Exception:
         return ''
+def ss_port(pattern, tcp=False):
+    flag = '-ltnp' if tcp else '-lunp'
+    out = run("ss %s 2>/dev/null | grep -iE '%s' | grep -oE ':[0-9]+' | head -1" % (flag, pattern)).strip()
+    return int(out[1:]) if out.startswith(':') and out[1:].isdigit() else 0
+
+# --- SRTP ---
+srtp_installed = os.path.exists('/usr/local/bin/vbridge-srtp-server') or os.path.exists('/etc/systemd/system/vbridge-srtp.service')
+srtp_port = 0
+try:
+    unit = open('/etc/systemd/system/vbridge-srtp.service').read()
+    m = re.search(r'-listen\s+\S*:(\d+)', unit)
+    if m:
+        srtp_port = int(m.group(1))
+except Exception:
+    pass
+if not srtp_port:
+    srtp_port = ss_port('vbridge-srtp')
+srtp_state = run('systemctl is-active vbridge-srtp 2>/dev/null').strip()
+
+# --- CSQTT ---
+csqtt_installed = os.path.exists('/opt/vbridge-csqtt/csqtt')
+csqtt_port = 0
+web_port = 0
+web_user = ''
+web_password = ''
+try:
+    d = json.load(open('/opt/vbridge-csqtt/config/deploy.json'))
+    csqtt_port = int(d.get('peer_port') or 0)
+    web_port = int(d.get('web_port') or 0)
+    web_user = d.get('web_user') or ''
+    web_password = d.get('web_password') or ''
+except Exception:
+    pass
+if not csqtt_port:
+    csqtt_port = ss_port('vbridge-csqtt|csqtt')
+if not web_port:
+    web_port = ss_port('vbridge-csqtt|csqtt', tcp=True)
+csqtt_state = run('systemctl is-active vbridge-csqtt 2>/dev/null').strip()
+
+# --- clients of the SRTP server tool ---
 raw = run('/usr/local/sbin/vbridge-srtp-client list')
 try:
     clients = (json.loads(raw) or {}).get('clients', [])
 except Exception:
     clients = []
-def port(pattern):
-    out = run("ss -lunp 2>/dev/null | grep -iE '%s' | grep -oE ':[0-9]+' | head -1" % pattern).strip()
-    return int(out[1:]) if out.startswith(':') and out[1:].isdigit() else 0
-srtp = port('vbridge-srtp')
-csqtt = port('vbridge-csqtt|csqtt')
-srtp_state = run('systemctl is-active vbridge-srtp 2>/dev/null').strip()
-csqtt_state = run('systemctl is-active vbridge-csqtt 2>/dev/null').strip()
-print(json.dumps({'ok': True, 'message': 'OK', 'srtp_port': srtp, 'csqtt_port': csqtt,
-                  'srtp_state': srtp_state, 'csqtt_state': csqtt_state, 'clients': clients}))
+
+print(json.dumps({'ok': True, 'message': 'OK',
+                  'srtp_installed': srtp_installed, 'srtp_port': srtp_port, 'srtp_state': srtp_state,
+                  'csqtt_installed': csqtt_installed, 'csqtt_port': csqtt_port, 'csqtt_state': csqtt_state,
+                  'web_port': web_port, 'web_user': web_user, 'web_password': web_password,
+                  'clients': clients}))
 PY`
+	case "panel.clients":
+		// Read all CSQTT panel accounts (name, IP, traffic, csqtt:// link) so
+		// they can be copied or imported without opening the web panel.
+		command = fmt.Sprintf(`python3 - <<'PY'
+import base64, http.cookiejar, json, ssl, urllib.request
+cfg = {}
+try:
+    cfg = json.load(open('/opt/vbridge-csqtt/config/deploy.json'))
+except Exception:
+    pass
+user = base64.b64decode('%s').decode() or cfg.get('web_user', 'admin')
+pw = base64.b64decode('%s').decode() or cfg.get('web_password', '')
+port = int(cfg.get('web_port') or 46002)
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx),
+                                     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+enc = 'c1:' + base64.b64encode(bytes(b + 47 for b in user.encode())).decode()
+body = json.dumps({'user': enc, 'pass': pw}).encode()
+base = 'https://127.0.0.1:%%d' %% port
+opener.open(urllib.request.Request(base + '/api/login', data=body,
+                                   headers={'Content-Type': 'application/json'}))
+accounts = json.loads(opener.open(base + '/api/clients').read())
+rows = [{'name': a.get('name') or '', 'ip': a.get('ip') or '', 'link': a.get('link') or '',
+         'up': a.get('up') or 0, 'down': a.get('down') or 0, 'active': bool(a.get('active'))}
+        for a in accounts]
+print(json.dumps({'ok': True, 'message': 'OK', 'accounts': rows}))
+PY`, base64.StdEncoding.EncodeToString([]byte(req.WebUser)), base64.StdEncoding.EncodeToString([]byte(req.WebPassword)))
 	case "detect":
 		// Read the real listening ports from the server instead of trusting a
 		// port typed in the UI (CSQTT and SRTP listen on different ones).

@@ -95,7 +95,7 @@ export default function App() {
           <div className="brand-mark"><img src={logo} alt="LetsTune" /></div>
           <div>
             <div className="brand-name">LetsTune</div>
-            <div className="brand-sub">1.0</div>
+            <div className="brand-sub">{__APP_VERSION__}</div>
           </div>
         </div>
         <nav className="nav">

@@ -16,6 +16,11 @@ const blankClient = (): SrtpClient => ({
   id: '', label: '', address: '', public_key: '', created_at: 0, config: ''
 })
 
+const fmtTraffic = (n: number): string =>
+  n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} ГБ`
+    : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} МБ`
+      : `${Math.round(n / 1024)} КБ`
+
 export default function ServerView({ notify }: { notify: (t: string, d?: string, k?: Toast['kind']) => void }) {
   const [servers, setServers] = useState<ServerConfig[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -28,7 +33,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
   const [clientKind, setClientKind] = useState<'srtp' | 'csqtt'>('srtp')
   const [clients, setClients] = useState<SrtpClient[]>([])
   const [live, setLive] = useState<{ installed: boolean; clients: number; error?: string } | null>(null)
-  const [ports, setPorts] = useState<{ srtp: number; csqtt: number; srtpState?: string; csqttState?: string } | null>(null)
+  const [ports, setPorts] = useState<{ srtp: number; csqtt: number; srtpState?: string; csqttState?: string; srtpInstalled?: boolean; csqttInstalled?: boolean } | null>(null)
   const [tab, setTab] = useState<'status' | 'clients' | 'deploy'>('status')
   const [busy, setBusy] = useState(false)
   const [deployLog, setDeployLog] = useState<string[]>([])
@@ -63,7 +68,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     return { ...s, type, tunnelPort }
   }
 
-  const admin = (action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info', extra: Record<string, unknown> = {}) => {
+  const admin = (action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients', extra: Record<string, unknown> = {}) => {
     if (!current) throw new Error('Сервер не выбран')
     return api.srtpAdmin({
       action, host: current.host, port: current.sshPort,
@@ -83,9 +88,23 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     admin('info')
       .then(r => {
         if (cancelled) return
-        setLive({ installed: true, clients: (r.clients ?? []).length })
-        setPorts({ srtp: r.srtp_port ?? 0, csqtt: r.csqtt_port ?? 0, srtpState: r.srtp_state, csqttState: r.csqtt_state })
+        setLive({ installed: !!r.srtp_installed, clients: (r.clients ?? []).length })
+        setPorts({
+          srtp: r.srtp_port ?? 0, csqtt: r.csqtt_port ?? 0,
+          srtpState: r.srtp_state, csqttState: r.csqtt_state,
+          srtpInstalled: !!r.srtp_installed, csqttInstalled: !!r.csqtt_installed
+        })
         setClients(r.clients ?? [])
+        // Adopt credentials the server itself reports, so the CSQTT panel
+        // opens without typing them.
+        if ((r.web_user && !current.webUser) || (r.web_password && !current.webPassword) || (r.web_port && !current.webPort)) {
+          api.saveServer({
+            ...current,
+            webUser: current.webUser || r.web_user,
+            webPassword: current.webPassword || r.web_password,
+            webPort: current.webPort || r.web_port
+          }).then(refresh).catch(() => {})
+        }
       })
       .catch(e => { if (!cancelled) setLive({ installed: false, clients: 0, error: String(e) }) })
     return () => { cancelled = true }
@@ -170,14 +189,13 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
 
   const copyLink = async (c: SrtpClient) => {
     if (!current) return
-    // Ask the server for its real listening port instead of trusting the
-    // saved value (a CSQTT port in an SRTP profile silently breaks the link).
-    let port = current.type === 'csqtt' ? (current.tunnelPort || 46000) : (current.tunnelPort || 57000)
+    // SRTP clients belong to the SRTP listener: ask the server for its real
+    // port and never fall back to a saved value that may belong to CSQTT.
+    let port = 57000
     try {
       const detected = await admin('detect')
-      const real = current.type === 'csqtt' ? detected.csqtt_port : detected.srtp_port
-      if (real && real > 0) port = real
-    } catch { /* keep the saved port */ }
+      if (detected.srtp_port && detected.srtp_port > 0) port = detected.srtp_port
+    } catch { /* keep 57000 */ }
     const json = {
       name: c.label, mode: 'srtp', turn: 'dion:auto', useDION: true,
       peer: `${current.host}:${port}`,
@@ -188,6 +206,39 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     for (const b of bytes) bin += String.fromCharCode(b)
     await navigator.clipboard.writeText('vbridge://' + btoa(bin))
     notify('Ссылка vbridge:// скопирована', `${c.label} · ${current.host}:${port}`, 'ok')
+  }
+
+  const importSrtpClient = async (c: SrtpClient) => {
+    try {
+      // Reuse the copy path's link construction by writing it to the clipboard
+      // is not enough: build and import directly.
+      let port = current?.tunnelPort || 57000
+      try { const d = await admin('detect'); if (d.srtp_port) port = d.srtp_port } catch { /* ignore */ }
+      const json = { name: c.label, mode: 'srtp', turn: 'dion:auto', useDION: true, peer: `${current?.host}:${port}`, listen: '127.0.0.1:9000', n: 30, udp: true, wg: c.config }
+      const bytes = new TextEncoder().encode(JSON.stringify(json))
+      let bin = ''
+      for (const b of bytes) bin += String.fromCharCode(b)
+      await api.importLink('vbridge://' + btoa(bin))
+      notify('Профиль добавлен', c.label, 'ok')
+    } catch (e) { notify('Не удалось импортировать', String(e), 'err') }
+  }
+
+  const [panelAccounts, setPanelAccounts] = useState<{ name: string; ip: string; link: string; up: number; down: number; active: boolean }[]>([])
+  const loadPanelAccounts = async () => {
+    if (!current) return
+    setBusy(true)
+    try {
+      const r = await admin('panel.clients')
+      setPanelAccounts(r.accounts ?? [])
+      notify('Профили панели загружены', `${(r.accounts ?? []).length} шт.`, 'ok')
+    } catch (e) { notify('Не удалось получить профили панели', String(e), 'err') }
+    finally { setBusy(false) }
+  }
+  const importPanelAccount = async (a: { name: string; link: string }) => {
+    try {
+      await api.importLink(a.link)
+      notify('Профиль добавлен', a.name, 'ok')
+    } catch (e) { notify('Не удалось импортировать', String(e), 'err') }
   }
 
   const openPanel = () => {
@@ -288,15 +339,23 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
 
               {tab === 'status' && (
                 <>
+                  <div className="flex" style={{ justifyContent: 'flex-end', marginBottom: 10 }}>
+                    <button className="btn btn-sm" onClick={() => setReloadKey(k => k + 1)}>
+                      <IconRefresh size={14} />Обновить с сервера</button>
+                  </div>
                   <div className="stat-grid">
                     <div className="stat"><div className="stat-label">SRTP</div>
-                      <div className={'stat-value ' + (live?.installed ? 'text-green' : 'text-red')}>
-                        {live == null ? '…' : live.installed ? 'установлен' : 'не отвечает'}</div>
-                      <div className="stat-foot">{ports?.srtp ? `UDP ${ports.srtp}` : ports?.srtpState ? `сервис: ${ports.srtpState}` : 'порт не найден'}</div></div>
+                      <div className={'stat-value ' + (ports?.srtpInstalled ? 'text-green' : 'text-red')}>
+                        {ports == null ? '…' : ports.srtpInstalled ? 'установлен' : 'не установлен'}</div>
+                      <div className="stat-foot">
+                        {ports?.srtp ? `UDP ${ports.srtp}` : 'порт не найден'}{ports?.srtpState ? ` · ${ports.srtpState}` : ''}
+                      </div></div>
                     <div className="stat"><div className="stat-label">CSQTT</div>
-                      <div className={'stat-value ' + (ports?.csqtt ? 'text-green' : 'text-muted')}>
-                        {ports == null ? '…' : ports.csqtt ? 'установлен' : 'не найден'}</div>
-                      <div className="stat-foot">{ports?.csqtt ? `UDP ${ports.csqtt}` : ports?.csqttState ? `сервис: ${ports.csqttState}` : 'порт не найден'}</div></div>
+                      <div className={'stat-value ' + (ports?.csqttInstalled ? 'text-green' : 'text-muted')}>
+                        {ports == null ? '…' : ports.csqttInstalled ? 'установлен' : 'не установлен'}</div>
+                      <div className="stat-foot">
+                        {ports?.csqtt ? `UDP ${ports.csqtt}` : 'порт не найден'}{ports?.csqttState ? ` · ${ports.csqttState}` : ''}
+                      </div></div>
                     <div className="stat"><div className="stat-label">Клиентов SRTP</div>
                       <div className="stat-value accent">{live?.installed ? live.clients : '—'}</div></div>
                     <div className="stat"><div className="stat-label">Адрес</div>
@@ -338,6 +397,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
                               <div className="item-meta">{c.address} · {c.public_key.slice(0, 16)}…</div>
                             </div>
                             <button className="btn btn-sm" onClick={() => copyLink(c)} title="Скопировать ссылку vbridge://">Ссылка</button>
+                            <button className="btn btn-sm" onClick={() => importSrtpClient(c)} title="Добавить профиль в LetsTune">Импорт</button>
                             <button className="icon-btn" title="Скопировать WG-конфиг" onClick={() => copyClientConfig(c)}><IconCopy /></button>
                             <button className="icon-btn danger" onClick={() => delClient(c)}><IconTrash /></button>
                           </div>
@@ -379,6 +439,28 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
                               </div>
                             </div>
                             <button className="btn btn-sm" onClick={openPanel}>Изменить доступ к панели</button>
+                            <div className="divider" />
+                            <div className="flex" style={{ marginBottom: 10 }}>
+                              <span className="hint">Профили из панели CSQTT</span>
+                              <div className="spacer" />
+                              <button className="btn btn-sm" disabled={busy} onClick={loadPanelAccounts}>
+                                <IconRefresh size={14} />Загрузить из панели
+                              </button>
+                            </div>
+                            <div className="list">
+                              {panelAccounts.map(a => (
+                                <div className="list-item" key={a.link || a.name}>
+                                  <div className="item-icon" style={{ color: a.active ? 'var(--green)' : 'var(--muted-2)' }}>●</div>
+                                  <div className="item-main">
+                                    <div className="item-name">{a.name || a.ip}</div>
+                                    <div className="item-meta">{a.ip} · ↑{fmtTraffic(a.up)} ↓{fmtTraffic(a.down)}</div>
+                                  </div>
+                                  <button className="btn btn-sm" onClick={() => copyText(a.link, 'Ссылка')}>Ссылка</button>
+                                  <button className="btn btn-sm" onClick={() => importPanelAccount(a)}>Импорт</button>
+                                </div>
+                              ))}
+                              {panelAccounts.length === 0 && <div className="hint">Нажмите «Загрузить из панели».</div>}
+                            </div>
                           </>
                         )
                       })()}
@@ -394,7 +476,8 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
                     <select className="select" value={current.type}
                       onChange={async e => {
                         const type = e.target.value as ServerType
-                        await api.saveServer({ ...current, type }); await refresh()
+                        const next = withTypePort(current, type)
+                        await api.saveServer(next); await refresh()
                       }}>
                       <option value="csqtt">CSQTT 2.5</option>
                       <option value="srtp">SRTP</option>

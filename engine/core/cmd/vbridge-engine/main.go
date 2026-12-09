@@ -102,7 +102,12 @@ func main() {
 	// proxy, HTTP logs) goes to stderr so it cannot corrupt the protocol.
 	rpcOut := os.Stdout
 	os.Stdout = os.Stderr
-	rpc := func(body []byte) { rpcOut.Write(append(body, '\n')) }
+	var outMu sync.Mutex
+	rpc := func(body []byte) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		_, _ = rpcOut.Write(append(body, '\n'))
+	}
 
 	emit = func(event string, data any) {
 		body, _ := json.Marshal(map[string]any{"event": event, "data": data})
@@ -121,6 +126,7 @@ func main() {
 
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 1024*1024), 4*1024*1024)
+	var wg sync.WaitGroup
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -135,21 +141,49 @@ func main() {
 			reply(0, nil, err)
 			continue
 		}
-		result, err := func() (res any, e error) {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("panic in %s: %v", req.Method, r)
-					e = fmt.Errorf("внутренняя ошибка движка: %v", r)
-				}
+		wg.Add(1)
+		go func(req struct {
+			ID     int             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}) {
+			defer wg.Done()
+			// Session operations are ordered; anything else (SSH admin, link
+			// import) runs concurrently so a slow deploy never freezes the UI.
+			if sessionMethod(req.Method) {
+				sessionMu.Lock()
+				defer sessionMu.Unlock()
+			}
+			result, err := func() (res any, e error) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("panic in %s: %v", req.Method, r)
+						e = fmt.Errorf("внутренняя ошибка движка: %v", r)
+					}
+				}()
+				return dispatch(req.Method, req.Params)
 			}()
-			return dispatch(req.Method, req.Params)
-		}()
-		reply(req.ID, result, err)
+			reply(req.ID, result, err)
+		}(req)
 	}
 	if err := scanner.Err(); err != nil {
 		log.Printf("stdin: %v", err)
 	}
+	wg.Wait()
+	sessionMu.Lock()
 	stopCurrent()
+	sessionMu.Unlock()
+}
+
+// sessionMu serializes requests that touch the single VPN session.
+var sessionMu sync.Mutex
+
+func sessionMethod(method string) bool {
+	switch method {
+	case "connect", "disconnect", "status", "bypass", "path.change":
+		return true
+	}
+	return false
 }
 
 var emit = func(event string, data any) {}

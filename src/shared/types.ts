@@ -148,10 +148,16 @@ export interface SrtpAdminResult {
   csqtt_port?: number
   srtp_state?: string
   csqtt_state?: string
+  srtp_installed?: boolean
+  csqtt_installed?: boolean
+  web_port?: number
+  web_user?: string
+  web_password?: string
+  accounts?: Array<{ name: string; ip: string; link: string; up: number; down: number; active: boolean }>
 }
 
 export interface SrtpAdminRequest {
-  action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info'
+  action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients'
   host: string
   port: number
   user?: string

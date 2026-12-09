@@ -3,9 +3,10 @@ import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { registerIpc } from './ipc'
 import { getSettings } from './store'
-import { info, warn } from './logger'
+import { flushLogs, info, warn } from './logger'
 import { stopEngine } from './engine'
 import { relaunchElevated, isElevated } from './elevation'
+import { applyAutostart } from './autostart'
 import { checkForUpdates } from './update'
 
 let mainWindow: BrowserWindow | null = null
@@ -101,12 +102,8 @@ app.whenReady().then(async () => {
   }
 
   const settings = getSettings()
-  if (settings.autoStart) {
-    const exe = process.env['PORTABLE_EXECUTABLE_FILE'] || process.execPath
-    app.setLoginItemSettings({ openAtLogin: true, path: exe, args: ['--hidden'] })
-  } else {
-    app.setLoginItemSettings({ openAtLogin: false })
-  }
+  // Elevated autostart is a logon task with highest privileges.
+  applyAutostart(!!settings.autoStart)
   createWindow()
   createTray()
   registerIpc(() => mainWindow?.hide())
@@ -128,6 +125,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   quitting = true
+  flushLogs()
   await stopEngine().catch((e: unknown) => warn('app', String(e)))
 })
 

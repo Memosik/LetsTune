@@ -8,7 +8,7 @@ const TG_URL = 'https://t.me/lets_tune'
 
 export default function AboutView({ notify }: { notify: (t: string, d?: string, k?: Toast['kind']) => void }) {
   const [checking, setChecking] = useState(false)
-  const version = '1.0.0'
+  const version = __APP_VERSION__
 
   const check = async () => {
     setChecking(true)

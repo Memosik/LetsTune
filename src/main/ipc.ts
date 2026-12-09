@@ -1,4 +1,4 @@
-import { app, ipcMain, BrowserWindow, session, shell } from 'electron'
+import { ipcMain, BrowserWindow, session, shell } from 'electron'
 import type { AppSettings, AuthState, ServerClient, ServerConfig, SplitConfig, VpnProfile } from '../shared/types'
 import {
   getAuth, getLogs, getProfiles, getSelectedId, getServers, getSettings, getSplit,
@@ -8,6 +8,7 @@ import { info, ok, warn, err } from './logger'
 import { getEngine } from './engine'
 import { parseLink, profileToLink } from './links'
 import { checkForUpdates } from './update'
+import { applyAutostart } from './autostart'
 
 const notify = (event: string, data: unknown) => {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -145,7 +146,16 @@ export function registerIpc(onTray: () => void) {
       if (p.provider === 'srtp' && !p.peer) {
         const candidates = getServers().filter(s => s.host && (s.type === 'srtp' || s.type === 'existing'))
         if (candidates.length === 1) {
-          p.peer = `${candidates[0].host}:${candidates[0].tunnelPort || 57000}`
+          const s = candidates[0]
+          let port = 57000
+          try {
+            const d = await engine.call('srtp.admin', {
+              action: 'detect', host: s.host, port: s.sshPort,
+              user: s.sshUser || 'root', password: s.sshPassword ?? ''
+            }) as { srtp_port?: number }
+            if (d?.srtp_port) port = d.srtp_port
+          } catch { /* server unreachable: keep the SRTP default */ }
+          p.peer = `${s.host}:${port}`
         }
       }
     }
@@ -184,13 +194,7 @@ export function registerIpc(onTray: () => void) {
   ipcMain.handle('settings:get', () => getSettings())
   ipcMain.handle('settings:save', (_e, s: AppSettings) => {
     setSettings(s)
-    // Apply autostart immediately. For portable builds the outer exe must be
-    // registered, not the temporary extracted one.
-    try {
-      const exe = process.env['PORTABLE_EXECUTABLE_FILE'] || process.execPath
-      app.setLoginItemSettings({ openAtLogin: !!s.autoStart, path: exe, args: ['--hidden'] })
-      info('settings', `Автозапуск: ${s.autoStart ? 'включён' : 'выключен'}`)
-    } catch (e) { warn('settings', `Автозапуск: ${String(e)}`) }
+    applyAutostart(!!s.autoStart)
     info('settings', 'Настройки сохранены')
   })
   ipcMain.handle('logs:get', () => getLogs())
