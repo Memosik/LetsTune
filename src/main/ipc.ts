@@ -1,10 +1,17 @@
 import { ipcMain, BrowserWindow, session, shell } from 'electron'
-import type { AppSettings, AuthState, ServerClient, ServerConfig, SplitConfig, VpnProfile } from '../shared/types'
+import { createHash } from 'crypto'
+import type {
+  AppSettings, AuthState, OwnerSubscription, ServerClient, ServerConfig, SplitConfig,
+  StoredSubscription, SubscriptionEntry, SubscriptionPayload, VpnProfile
+} from '../shared/types'
 import {
-  getAuth, getLogs, getProfiles, getSelectedId, getServers, getSettings, getSplit,
-  setAuth, setLogs, setProfiles, setSelectedId, setServers, setSettings, setSplit
+  getAuth, getLogs, getOwnerSubscriptions, getProfiles, getSelectedId, getServers, getSettings, getSplit,
+  getSubscriptions,
+  setAuth, setLogs, setOwnerSubscriptions, setProfiles, setSelectedId, setServers, setSettings, setSplit,
+  setSubscriptions
 } from './store'
 import { info, ok, warn, err } from './logger'
+import { pingHosts } from './ping'
 import { getEngine } from './engine'
 import { parseLink, profileToLink } from './links'
 import { checkForUpdates } from './update'
@@ -96,12 +103,8 @@ export function registerIpc(onTray: () => void) {
   })
 
   ipcMain.handle('vpn:status', () => engine.status())
-  ipcMain.handle('vpn:connect', async (_e, id?: string) => {
-    const profile = getProfiles().find(p => p.id === id) ??
-      getProfiles().find(p => p.id === getSelectedId())
-    if (!profile) throw new Error('Профиль не выбран')
-    setSelectedId(profile.id)
-    info('vpn', `Подключение: ${profile.name} (${profile.provider})`)
+
+  const connectProfile = async (profile: VpnProfile) => {
     if (process.platform === 'win32') {
       const { isElevated } = await import('./elevation')
       if (!(await isElevated())) {
@@ -122,6 +125,15 @@ export function registerIpc(onTray: () => void) {
       }
       throw e
     }
+  }
+
+  ipcMain.handle('vpn:connect', async (_e, id?: string) => {
+    const profile = getProfiles().find(p => p.id === id) ??
+      getProfiles().find(p => p.id === getSelectedId())
+    if (!profile) throw new Error('Профиль не выбран')
+    setSelectedId(profile.id)
+    info('vpn', `Подключение: ${profile.name} (${profile.provider})`)
+    await connectProfile(profile)
   })
   ipcMain.handle('vpn:disconnect', (event) => {
     info('vpn', `disconnect: from=${event.senderFrame?.url ?? 'main'} stack=${new Error().stack?.split('\n').slice(1, 4).join(' | ')}`)
@@ -129,7 +141,8 @@ export function registerIpc(onTray: () => void) {
   })
   ipcMain.handle('vpn:bypass', (_e, enabled: boolean) => engine.setBypass(enabled))
 
-  ipcMain.handle('import:link', async (_e, link: string) => {
+  /** Builds a profile from any supported single link (no storage side effects). */
+  const profileFromLink = async (link: string): Promise<VpnProfile> => {
     let p: VpnProfile
     if (link.trim().startsWith('csqtt://')) {
       const r = await engine.call('import.csqtt', { link: link.trim() }) as
@@ -159,6 +172,11 @@ export function registerIpc(onTray: () => void) {
         }
       }
     }
+    return p
+  }
+
+  ipcMain.handle('import:link', async (_e, link: string) => {
+    const p = await profileFromLink(link)
     const list = getProfiles()
     list.push(p)
     setProfiles(list)
@@ -166,6 +184,196 @@ export function registerIpc(onTray: () => void) {
     notify('profiles', list)
     ok('import', `Импортирован профиль ${p.name}`)
     return p
+  })
+
+  // --- Multilink subscriptions (Happ-style) ---------------------------------
+  const subIdForUrl = (url: string) =>
+    createHash('sha256').update(url.trim()).digest('hex').slice(0, 16)
+
+  const fetchSubscription = async (urlRaw: string): Promise<SubscriptionPayload> => {
+    const url = urlRaw.trim()
+    let u: URL
+    try { u = new URL(url) } catch { throw new Error('Неверный URL подписки') }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      throw new Error('URL подписки должен начинаться с http:// или https://')
+    }
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 20000)
+    let res: Response
+    try {
+      res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'LetsTune', Accept: 'application/json' } })
+    } catch (e) {
+      throw new Error(`Подписка недоступна: ${String(e)}`)
+    } finally { clearTimeout(timer) }
+    if (!res.ok) throw new Error(`Подписка недоступна (HTTP ${res.status})`)
+    let json: unknown
+    try { json = JSON.parse(await res.text()) } catch { throw new Error('Подписка вернула не JSON') }
+    const root = (json ?? {}) as Record<string, unknown>
+    const arr = (Array.isArray(json) ? json : (root.servers ?? root.profiles ?? root.entries)) as unknown[]
+    if (!Array.isArray(arr)) throw new Error('В подписке нет списка серверов')
+    const servers: SubscriptionEntry[] = []
+    for (const raw of arr) {
+      if (!raw || typeof raw !== 'object') continue
+      const r = raw as Record<string, unknown>
+      const link = String(r.link ?? '')
+      if (!link) continue
+      const provider = String(r.provider ?? r.mode ?? '').toLowerCase() === 'csqtt' ? 'csqtt' as const : 'srtp' as const
+      const id = String(r.id ?? '').trim()
+        || `${provider}:${createHash('sha256').update(link).digest('hex').slice(0, 12)}`
+      servers.push({
+        id, name: String(r.name ?? 'Сервер'), provider,
+        peer: r.peer ? String(r.peer) : undefined, link,
+        turn: r.turn ? String(r.turn) : undefined,
+        useDION: r.useDION === true || String(r.turn ?? '') === 'dion:auto' ? true : undefined
+      })
+    }
+    return {
+      version: 1,
+      name: typeof root.name === 'string' ? root.name : undefined,
+      updatedAt: typeof root.updatedAt === 'number' ? root.updatedAt : Date.now(),
+      servers
+    }
+  }
+
+  // Serialize subscription applies: a startup sync racing a manual refresh
+  // (or an import) must not push the same entries twice into one list.
+  let subApplyChain: Promise<unknown> = Promise.resolve()
+  const withSubLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = subApplyChain.then(fn, fn)
+    subApplyChain = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  /** Creates/updates/removes the profiles owned by one subscription URL. */
+  const applySubscriptionLocked = async (urlRaw: string) => {
+    const url = urlRaw.trim()
+    const data = await fetchSubscription(url)
+    const subId = subIdForUrl(url)
+    // Deep-copy: getProfiles() returns the store's live array, and this sync
+    // awaits the engine per entry. Mutating that array directly would make
+    // background edits (deletions) resurrect or duplicate profiles.
+    let profiles: VpnProfile[] = JSON.parse(JSON.stringify(getProfiles()))
+    // Self-heal accidental duplicates: same profile id, or same entry of this
+    // subscription stored twice.
+    const seenIds = new Set<string>()
+    const seenEntries = new Set<string>()
+    profiles = profiles.filter(pr => {
+      if (seenIds.has(pr.id)) return false
+      seenIds.add(pr.id)
+      if (pr.subId === subId && pr.subEntryId) {
+        if (seenEntries.has(pr.subEntryId)) return false
+        seenEntries.add(pr.subEntryId)
+      }
+      return true
+    })
+    let added = 0
+    let updated = 0
+    const seen = new Set<string>()
+    for (const entry of data.servers) {
+      seen.add(entry.id)
+      const parsed = await profileFromLink(entry.link)
+      const name = entry.name?.trim() ? entry.name : parsed.name
+      const peer = entry.peer?.trim() ? entry.peer : parsed.peer
+      const provider = entry.provider === 'csqtt' ? 'csqtt' as const : parsed.provider
+      if (entry.provider === 'csqtt') {
+        // Multilink CSQTT always bootstraps TURN through DION, like SRTP
+        // entries. The raw csqtt:// link carries no turn, so pin dion:auto
+        // here; the CSQTT password still comes from decrypting the link.
+        parsed.calls = ['dion:auto']
+        parsed.dion = true
+      }
+      const ix = profiles.findIndex(pr => pr.subId === subId && pr.subEntryId === entry.id)
+      if (ix >= 0) {
+        profiles[ix] = {
+          ...profiles[ix], ...parsed, id: profiles[ix].id, name, peer, provider,
+          subId, subEntryId: entry.id, createdAt: profiles[ix].createdAt, updatedAt: Date.now()
+        }
+        updated++
+      } else {
+        profiles.push({
+          ...parsed, name, peer, provider, subId, subEntryId: entry.id,
+          createdAt: Date.now(), updatedAt: Date.now()
+        })
+        added++
+      }
+    }
+    const before = profiles.length
+    profiles = profiles.filter(pr => !(pr.subId === subId && pr.subEntryId && !seen.has(pr.subEntryId)))
+    const removed = before - profiles.length
+    setProfiles(profiles)
+    if (getSelectedId() && !profiles.some(pr => pr.id === getSelectedId())) {
+      setSelectedId(profiles[0]?.id ?? null)
+    }
+    const subs = getSubscriptions()
+    const stored: StoredSubscription = {
+      id: subId, url,
+      name: data.name || subs.find(s => s.id === subId)?.name || 'Мультиссылка',
+      updatedAt: data.updatedAt, lastSyncAt: Date.now(),
+      entryIds: data.servers.map(s => s.id)
+    }
+    const six = subs.findIndex(s => s.id === subId)
+    if (six >= 0) subs[six] = stored; else subs.push(stored)
+    setSubscriptions(subs)
+    notify('profiles', profiles)
+    ok('import', `Подписка «${stored.name}»: +${added} ~${updated} -${removed}`)
+    return { subscription: stored, added, updated, removed }
+  }
+
+  const applySubscription = (urlRaw: string) => withSubLock(() => applySubscriptionLocked(urlRaw))
+
+  ipcMain.handle('sub:import', async (_e, url: string) => applySubscription(url))
+  ipcMain.handle('sub:refresh', async (_e, id?: string) => {
+    const subs = getSubscriptions().filter(s => !id || s.id === id)
+    const out: Array<Awaited<ReturnType<typeof applySubscription>>> = []
+    let firstErr: unknown
+    for (const s of subs) {
+      try { out.push(await applySubscription(s.url)) }
+      catch (e) { if (firstErr === undefined) firstErr = e; warn('import', `Подписка «${s.name}» не обновилась: ${String(e)}`) }
+    }
+    // One dead subscription must not block the others; surface the error only
+    // when nothing at all could be refreshed (or a single one was requested).
+    if (firstErr !== undefined && (out.length === 0 || id)) throw firstErr
+    return out
+  })
+  ipcMain.handle('sub:list', () => getSubscriptions())
+  ipcMain.handle('sub:delete', (_e, id: string) => {
+    setSubscriptions(getSubscriptions().filter(s => s.id !== id))
+    const profiles = getProfiles().filter(p => p.subId !== id)
+    setProfiles(profiles)
+    if (getSelectedId() && !profiles.some(p => p.id === getSelectedId())) {
+      setSelectedId(profiles[0]?.id ?? null)
+    }
+    notify('profiles', profiles)
+  })
+  // Fast ICMP availability (not a tunnel test): keyed by host, null = down.
+  ipcMain.handle('sub:ping', (_e, targets: string[]) => pingHosts(targets || []))
+
+  ipcMain.handle('owner-sub:list', () => getOwnerSubscriptions())
+  ipcMain.handle('owner-sub:save', (_e, o: OwnerSubscription) => {
+    const list = getOwnerSubscriptions()
+    const ix = list.findIndex(x => x.id === o.id)
+    if (ix >= 0) list[ix] = o; else list.push(o)
+    setOwnerSubscriptions(list)
+  })
+  ipcMain.handle('owner-sub:delete', (_e, id: string) =>
+    setOwnerSubscriptions(getOwnerSubscriptions().filter(x => x.id !== id)))
+  ipcMain.handle('sub:publish', async (_e, serverId: string, token: string, subPort: number, payload: string) => {
+    const s = getServers().find(x => x.id === serverId)
+    if (!s) throw new Error('Сервер-хостер подписки не найден')
+    const port = Number(subPort) || 18080
+    await engine.call('srtp.admin', {
+      action: 'sub.publish', host: s.host, port: Number(s.sshPort) || 22,
+      user: s.sshUser || 'root', password: s.sshPassword ?? '', token, subPort: port, payload
+    })
+    return { url: `http://${s.host}:${port}/${token}.json` }
+  })
+  ipcMain.handle('sub:unpublish', async (_e, serverId: string, token: string) => {
+    const s = getServers().find(x => x.id === serverId)
+    if (!s) throw new Error('Сервер-хостер подписки не найден')
+    await engine.call('srtp.admin', {
+      action: 'sub.delete', host: s.host, port: Number(s.sshPort) || 22,
+      user: s.sshUser || 'root', password: s.sshPassword ?? '', token
+    })
   })
   ipcMain.handle('import:file', async (_e, path: string) => {
     const { readFileSync } = await import('fs')
@@ -210,7 +418,7 @@ export function registerIpc(onTray: () => void) {
     info('server', `Сохранён сервер ${item.name}`)
   })
   ipcMain.handle('server:delete', (_e, id: string) => setServers(getServers().filter(s => s.id !== id)))
-  ipcMain.handle('srtp.admin', async (_e, req: { action: string; host: string; port: number; user?: string; password: string; label?: string; clientId?: string }) => {
+  ipcMain.handle('srtp.admin', async (_e, req: { action: string; host: string; port: number; user?: string; password: string; label?: string; clientId?: string; token?: string; subPort?: number; payload?: string; webUser?: string; webPassword?: string }) => {
     if (!req?.host) throw new Error('Сервер не выбран')
     return engine.call('srtp.admin', req)
   })

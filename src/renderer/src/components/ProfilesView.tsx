@@ -1,8 +1,8 @@
-import { useState } from 'react'
-import type { Provider, VpnProfile } from '../../../shared/types'
+import { useEffect, useState } from 'react'
+import type { Provider, StoredSubscription, VpnProfile } from '../../../shared/types'
 import { api } from '../api'
 import type { Toast } from '../App'
-import { IconCopy, IconEdit, IconPlus, IconQr, IconTrash, IconUpload, IconClose } from './icons'
+import { IconBolt, IconCopy, IconEdit, IconPlus, IconQr, IconRefresh, IconTrash, IconUpload, IconClose } from './icons'
 
 interface Props {
   profiles: VpnProfile[]
@@ -21,6 +21,49 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
   const [editing, setEditing] = useState<VpnProfile | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
+  const [subs, setSubs] = useState<StoredSubscription[]>([])
+  const [ping, setPing] = useState<Record<string, number | null>>({})
+  const [pingBusy, setPingBusy] = useState(false)
+  const [subBusy, setSubBusy] = useState(false)
+
+  const loadSubs = async () => {
+    try { setSubs(await api.listSubscriptions()) } catch { /* older build */ }
+  }
+  useEffect(() => { loadSubs() }, [])
+
+  const hostOf = (p: VpnProfile): string =>
+    (p.peer ?? '').split(':')[0]?.trim() ?? ''
+
+  const checkAvailabilityOf = async (list: VpnProfile[]) => {
+    const hosts = [...new Set(list.map(hostOf).filter(Boolean))]
+    if (!hosts.length) { notify('Нечего проверять', 'У профилей нет адреса сервера.', 'err'); return }
+    setPingBusy(true)
+    try {
+      const res = await api.pingHosts(hosts)
+      setPing(prev => ({ ...prev, ...res }))
+    } catch (e) { notify('Проверка доступности не удалась', String(e), 'err') }
+    finally { setPingBusy(false) }
+  }
+
+  const refreshSubs = async () => {
+    setSubBusy(true)
+    try {
+      const out = await api.refreshSubscriptions()
+      await loadSubs(); await onRefresh()
+      notify('Мультиссылки обновлены',
+        out.map(r => `${r.subscription.name}: +${r.added} ~${r.updated} -${r.removed}`).join(' · ') || 'Нет мультиссылок', 'ok')
+    } catch (e) { notify('Не удалось обновить мультиссылки', String(e), 'err') }
+    finally { setSubBusy(false) }
+  }
+
+  const deleteSub = async (s: StoredSubscription) => {
+    if (!confirm(`Удалить мультиссылку «${s.name}»? Её профили будут удалены.`)) return
+    try {
+      await api.deleteSubscription(s.id)
+      await loadSubs(); await onRefresh()
+      notify('Мультиссылка удалена', s.name, 'ok')
+    } catch (e) { notify('Не удалось удалить мультиссылку', String(e), 'err') }
+  }
 
   const save = async () => {
     if (!editing) return
@@ -44,11 +87,19 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
   }
 
   const doImport = async () => {
+    const text = importText.trim()
     try {
-      const p = await api.importLink(importText.trim())
+      if (/^https?:\/\//i.test(text)) {
+        const r = await api.importSubscription(text)
+        setImportOpen(false); setImportText('')
+        await loadSubs(); await onRefresh()
+        notify('Мультиссылка добавлена', `${r.subscription.name}: +${r.added} новых, ~${r.updated} обновлено`, 'ok')
+        return
+      }
+      const p = await api.importLink(text)
       setImportOpen(false); setImportText(''); await onRefresh()
       notify('Профиль импортирован', p.name, 'ok')
-    } catch (e) { notify('Не удалось импортировать ссылку', String(e), 'err') }
+    } catch (e) { notify('Не удалось импортировать', String(e), 'err') }
   }
 
   const copyLink = async (p: VpnProfile) => {
@@ -75,6 +126,12 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
           <div className="view-desc">Несколько конфигураций — переключайтесь без переподключения настроек</div>
         </div>
         <div className="flex">
+          {subs.length > 0 && (
+            <button className="btn" disabled={subBusy} onClick={refreshSubs}><IconRefresh size={15} />Обновить мультиссылки</button>
+          )}
+          <button className="btn" disabled={pingBusy || profiles.length === 0} onClick={() => checkAvailabilityOf(profiles)} title="Проверить доступность всех серверов (ICMP)">
+            <IconBolt size={16} />Доступность{pingBusy ? '…' : ''}
+          </button>
           <button className="btn" onClick={() => setImportOpen(true)}><IconUpload size={16} />Импорт</button>
           <button className="btn btn-primary" onClick={() => setEditing(emptyProfile())}><IconPlus size={16} />Новый профиль</button>
         </div>
@@ -100,8 +157,21 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
                 <div className="item-meta">{p.peer ?? p.calls?.[0] ?? '—'} · {p.n ?? 20} соединений</div>
               </div>
               <span className={'badge ' + p.provider}>{p.provider}</span>
+              {p.subId && <span className="badge wg" title="Профиль из мультиссылки">мультиссылка</span>}
+              {(() => {
+                const h = hostOf(p)
+                if (!h || !(h in ping)) return null
+                const ok = ping[h] != null
+                return (
+                  <span className="badge" style={{ color: ok ? 'var(--green)' : 'var(--red, #f87171)' }}
+                    title={`Доступность сервера ${h} (ICMP)`}>
+                    ⚡ {ok ? 'доступен' : 'недоступен'}
+                  </span>
+                )
+              })()}
               {selectedId === p.id && <span className="badge" style={{ color: 'var(--green)' }}>выбран</span>}
               <div className="item-actions">
+                <button className="icon-btn" title="Проверить доступность сервера (ICMP)" disabled={pingBusy || !hostOf(p)} onClick={() => checkAvailabilityOf([p])}><IconBolt size={16} /></button>
                 <button className="icon-btn" title="Копировать ссылку" onClick={() => copyLink(p)}><IconCopy /></button>
                 <button className="icon-btn" title="Изменить" onClick={() => setEditing({ ...p, provider: p.provider === 'csqtt' ? 'csqtt' : 'srtp' })}><IconEdit /></button>
                 <button className="icon-btn danger" title="Удалить" onClick={() => remove(p)}><IconTrash /></button>
@@ -111,11 +181,35 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
         </div>
       )}
 
+      {subs.length > 0 && (
+        <div className="card card-pad" style={{ marginTop: 20 }}>
+          <div className="card-title">Мультиссылки</div>
+          <p className="card-sub">Серверы обновляются автоматически при запуске приложения и по кнопке «Обновить мультиссылки».</p>
+          <div className="list">
+            {subs.map(s => (
+              <div className="list-item" key={s.id}>
+                <div className="item-icon"><IconBolt size={17} /></div>
+                <div className="item-main">
+                  <div className="item-name">{s.name}</div>
+                  <div className="item-meta mono" style={{ wordBreak: 'break-all' }}>{s.url}</div>
+                  <div className="item-meta">
+                    {s.entryIds.length} серверов{s.lastSyncAt ? ` · обновлено ${new Date(s.lastSyncAt).toLocaleString('ru-RU')}` : ''}
+                  </div>
+                </div>
+                <button className="btn btn-sm" disabled={subBusy} onClick={refreshSubs}><IconRefresh size={14} />Обновить</button>
+                <button className="icon-btn danger" title="Удалить мультиссылку и её профили" onClick={() => deleteSub(s)}><IconTrash size={15} /></button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="card card-pad" style={{ marginTop: 20 }}>
         <div className="card-title">Форматы импорта</div>
-        <p className="card-sub">Поддерживаются форматы vbridge, csqtt и srtp</p>
+        <p className="card-sub">Поддерживаются форматы vbridge, csqtt, srtp и мультиссылки</p>
         <div className="grid-2">
           <div className="hint">
+            <b className="text-sm">http://…/&lt;token&gt;.json</b> — мультиссылка: несколько серверов по одной ссылке.<br />
             <b className="text-sm">vbridge://</b> — base64 JSON с параметрами TURN/WireGuard.<br />
             <b className="text-sm">csqtt://</b> — зашифрованная ссылка CSQTT 2.5.
           </div>
@@ -180,11 +274,11 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
               <div className="modal-title">Импорт профиля</div>
               <button className="icon-btn" onClick={() => setImportOpen(false)}><IconClose /></button>
             </div>
-            <p className="card-sub">Вставьте ссылку из буфера обмена: vbridge://, csqtt://, wdtt:// или vkturnproxy://</p>
+            <p className="card-sub">Вставьте мультиссылку (http://…/*.json — список серверов придёт сам), либо ссылку vbridge://, csqtt://, wdtt:// или vkturnproxy://</p>
             <div className="field">
-              <label>Ссылка или base64</label>
+              <label>Ссылка</label>
               <textarea className="textarea" value={importText} onChange={e => setImportText(e.target.value)}
-                placeholder="vbridge://eyJ0dXJuIjoiLi4uIn0=" />
+                placeholder={'http://203.0.113.10:18080/токен.json\nили vbridge://eyJ0dXJuIjoiLi4uIn0='} />
             </div>
             <div className="flex" style={{ marginTop: 4 }}>
               <button className="btn btn-sm" onClick={async () => {

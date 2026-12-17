@@ -50,6 +50,11 @@ type srtpAdminRequest struct {
 	WebPassword  string `json:"webPassword"`
 	MainPassword string `json:"mainPassword"`
 	DNS          string `json:"dns"`
+
+	// Subscription (multilink) parameters.
+	Token   string `json:"token"`
+	SubPort int    `json:"subPort"`
+	Payload string `json:"payload"`
 }
 
 const (
@@ -392,6 +397,73 @@ PY
 systemctl restart vbridge-csqtt
 printf '{"ok":true,"message":"Доступ к панели обновлён"}\n'
 `, ub, pb)
+	case "sub.publish":
+		// Publish a multilink (subscription JSON) onto this VPS: a static file
+		// under /opt/letstune-sub served by a tiny python3 http.server unit.
+		// The token in the file name is the capability (unguessable), like
+		// Happ/3X-UI subscription URLs.
+		if !validSubToken(req.Token) {
+			return nil, fmt.Errorf("неверный токен подписки")
+		}
+		if req.Payload == "" {
+			return nil, fmt.Errorf("пустая подписка")
+		}
+		subPort := req.SubPort
+		if subPort == 0 {
+			subPort = 18080
+		}
+		payloadB64 := base64.StdEncoding.EncodeToString([]byte(req.Payload))
+		filePath := shellQuote("/opt/letstune-sub/" + req.Token + ".json")
+		command = fmt.Sprintf(`set -e
+printf 'DPkg::Lock::Timeout "180";\n' > /tmp/lt-apt.conf
+export APT_CONFIG=/tmp/lt-apt.conf
+export DEBIAN_FRONTEND=noninteractive
+dpkg --configure -a >/dev/null 2>&1 || true
+apt-get -f install -y -qq >/dev/null 2>&1 || true
+command -v python3 >/dev/null 2>&1 || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3; }
+PORT=%d
+if ss -ltnp 2>/dev/null | grep -q ":$PORT " && ! systemctl is-active --quiet letstune-sub; then
+  echo "ОШИБКА: TCP-порт $PORT уже занят другим сервисом:"; ss -ltnp | grep ":$PORT "; exit 1
+fi
+mkdir -p /opt/letstune-sub
+printf '%%s' '%s' | base64 -d > %s
+chmod 644 %s
+cat > /etc/systemd/system/letstune-sub.service <<'UNIT'
+[Unit]
+Description=LetsTune subscription (multilink) static server
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 -m http.server %d --directory /opt/letstune-sub --bind 0.0.0.0
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable letstune-sub >/dev/null 2>&1 || true
+systemctl restart letstune-sub
+sleep 1
+systemctl is-active --quiet letstune-sub || { echo 'ERROR: letstune-sub не запустился'; systemctl status letstune-sub --no-pager -l | tail -10; exit 1; }
+printf '{"ok":true,"message":"OK"}'
+`, subPort, payloadB64, filePath, filePath, subPort)
+	case "sub.delete":
+		if !validSubToken(req.Token) {
+			return nil, fmt.Errorf("неверный токен подписки")
+		}
+		command = fmt.Sprintf("rm -f %s; printf '{\"ok\":true,\"message\":\"OK\"}'", shellQuote("/opt/letstune-sub/"+req.Token+".json"))
+	case "restart":
+		if req.Kind != "srtp" && req.Kind != "csqtt" {
+			return nil, fmt.Errorf("укажите протокол: srtp или csqtt")
+		}
+		svc := "vbridge-srtp"
+		if req.Kind == "csqtt" {
+			svc = "vbridge-csqtt"
+		}
+		command = "systemctl cat " + shellQuote(svc) + " >/dev/null 2>&1 || { printf '{\"ok\":false,\"message\":\"Сервис не установлен на сервере\"}'; exit 0; }; " +
+			"systemctl restart " + shellQuote(svc) + " 2>&1; sleep 1; ST=$(systemctl is-active " + shellQuote(svc) + " 2>/dev/null || true); " +
+			"printf '{\"ok\":true,\"message\":\"OK\",\"state\":\"%s\"}' \"$ST\""
 	case "deploy":
 		if req.Kind == "csqtt" {
 			cmd, binary, err := csqttDeployCommand(client, req)
@@ -456,6 +528,18 @@ printf '{"ok":true,"message":"Доступ к панели обновлён"}\n'
 		return nil, fmt.Errorf("сервер вернул неожиданный ответ: %.200s", string(out))
 	}
 	return json.RawMessage(out), nil
+}
+
+func validSubToken(s string) bool {
+	if len(s) < 8 || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func shellQuote(s string) string {

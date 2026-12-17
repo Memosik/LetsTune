@@ -19,6 +19,18 @@ const api: VBridgeApi = {
   importFile: path => call('import:file', path),
   exportLink: id => call('export:link', id),
 
+  importSubscription: url => call('sub:import', url),
+  refreshSubscriptions: id => call('sub:refresh', id),
+  listSubscriptions: () => call('sub:list'),
+  deleteSubscription: id => call('sub:delete', id),
+  pingHosts: targets => call('sub:ping', targets),
+
+  listOwnerSubscriptions: () => call('owner-sub:list'),
+  saveOwnerSubscription: sub => call('owner-sub:save', sub),
+  deleteOwnerSubscription: id => call('owner-sub:delete', id),
+  publishSubscription: (serverId, token, subPort, payload) => call('sub:publish', serverId, token, subPort, payload),
+  unpublishSubscription: (serverId, token) => call('sub:unpublish', serverId, token),
+
   getSplit: () => call('split:get'),
   saveSplit: config => call('split:save', config),
 

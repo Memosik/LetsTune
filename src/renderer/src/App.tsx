@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ConnState, ConnectionStatus, LogEntry, VpnProfile } from '../../shared/types'
 import { api } from './api'
 import {
@@ -42,11 +42,16 @@ export default function App() {
     setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 4500)
   }, [])
 
+  const refreshSeq = useRef(0)
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeq.current
     try {
       const [s, p, sel, l] = await Promise.all([
         api.getStatus(), api.getProfiles(), api.getSelectedProfile(), api.getLogs()
       ])
+      // A slower earlier refresh must not overwrite a newer list (that is how
+      // deleted/duplicated profiles briefly reappeared in the UI).
+      if (seq !== refreshSeq.current) return
       setStatus(s)
       setProfiles(p)
       setSelectedId(sel)
@@ -58,6 +63,8 @@ export default function App() {
 
   useEffect(() => {
     refresh()
+    // Multilink subscriptions refresh silently on startup (owner edits reach us here).
+    api.refreshSubscriptions().then(() => refresh()).catch(() => {})
     api.getSettings().then(s => {
       document.documentElement.dataset.theme = s.theme === 'light' ? 'light' : 'dark'
     }).catch(() => {})

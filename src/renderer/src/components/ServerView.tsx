@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ServerConfig, SrtpClient } from '../../../shared/types'
+import type { OwnerSubscription, ServerConfig, SubscriptionEntry, SrtpClient } from '../../../shared/types'
 import { api } from '../api'
 import type { Toast } from '../App'
-import { IconClose, IconCopy, IconEye, IconEyeOff, IconPlus, IconRefresh, IconServer, IconTrash } from './icons'
+import { IconBolt, IconClose, IconCopy, IconEye, IconEyeOff, IconPlus, IconRefresh, IconServer, IconTrash } from './icons'
 
 type ServerType = ServerConfig['type']
 
@@ -68,7 +68,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     return { ...s, type, tunnelPort }
   }
 
-  const admin = (action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients', extra: Record<string, unknown> = {}) => {
+  const admin = (action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients' | 'restart', extra: Record<string, unknown> = {}) => {
     if (!current) throw new Error('Сервер не выбран')
     return api.srtpAdmin({
       action, host: current.host, port: current.sshPort,
@@ -109,6 +109,20 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
       .catch(e => { if (!cancelled) setLive({ installed: false, clients: 0, error: String(e) }) })
     return () => { cancelled = true }
   }, [selected, servers, reloadKey])
+
+  const restartService = async (kind: 'srtp' | 'csqtt') => {
+    if (!current) return
+    const name = kind === 'srtp' ? 'SRTP' : 'CSQTT'
+    if (!confirm(`Перезапустить ${name} на сервере ${current.host}? Подключённые клиенты будут отключены на время перезапуска.`)) return
+    setBusy(true)
+    try {
+      const r = await admin('restart', { kind })
+      if (r.ok === false) throw new Error(r.message || 'сервис не установлен на сервере')
+      notify(`${name} перезапущен`, r.state ? `Состояние сервиса: ${r.state}` : current.host, 'ok')
+      setReloadKey(k => k + 1)
+    } catch (e) { notify(`Не удалось перезапустить ${name}`, String(e), 'err') }
+    finally { setBusy(false) }
+  }
 
   const tuneServer = async () => {
     if (!current) return
@@ -272,6 +286,136 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     notify(`${what} скопирован`, undefined, 'ok')
   }
 
+  // --- Multilink (Happ-style subscription) -----------------------------------
+  interface Candidate { entryId: string; name: string; provider: 'srtp' | 'csqtt'; peer: string; link: string; serverName: string }
+  const [multiOpen, setMultiOpen] = useState(false)
+  const [ownerSubs, setOwnerSubs] = useState<OwnerSubscription[]>([])
+  const [multiName, setMultiName] = useState('')
+  const [multiHostId, setMultiHostId] = useState('')
+  const [multiToken, setMultiToken] = useState('')
+  const [multiEditId, setMultiEditId] = useState<string | null>(null)
+  const [candidates, setCandidates] = useState<Candidate[]>([])
+  const [checked, setChecked] = useState<Set<string>>(new Set())
+  const [multiBusy, setMultiBusy] = useState(false)
+
+  const genToken = () => Array.from(crypto.getRandomValues(new Uint8Array(16)))
+    .map(b => b.toString(16).padStart(2, '0')).join('')
+
+  const loadOwnerSubs = async () => {
+    try { setOwnerSubs(await api.listOwnerSubscriptions()) } catch { /* ignore */ }
+  }
+
+  const resetMulti = () => {
+    setMultiEditId(null); setMultiName(''); setMultiToken(genToken())
+    setCandidates([]); setChecked(new Set())
+    setMultiHostId(current?.id ?? servers[0]?.id ?? '')
+  }
+
+  const openMulti = async () => {
+    setMultiOpen(true)
+    resetMulti()
+    await loadOwnerSubs()
+  }
+
+  const buildSrtpLink = (c: SrtpClient, host: string, port: number) => {
+    const json = {
+      name: c.label, mode: 'srtp', turn: 'dion:auto', useDION: true,
+      peer: `${host}:${port}`, listen: '127.0.0.1:9000', n: 30, udp: true, wg: c.config
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify(json))
+    let bin = ''
+    for (const b of bytes) bin += String.fromCharCode(b)
+    return 'vbridge://' + btoa(bin)
+  }
+
+  const loadCandidates = async (preselect?: string[]) => {
+    setMultiBusy(true)
+    const out: Candidate[] = []
+    for (const srv of servers) {
+      const base = { host: srv.host, port: srv.sshPort, user: srv.sshUser || 'root', password: srv.sshPassword ?? '' }
+      let srtpPort = 0
+      let csqttPort = 0
+      try {
+        const info = await api.srtpAdmin({ ...base, action: 'info' })
+        srtpPort = info.srtp_port ?? 0
+        csqttPort = info.csqtt_port ?? 0
+        for (const c of (info.clients ?? [])) {
+          const port = srtpPort || (srv.type !== 'csqtt' && srv.tunnelPort ? srv.tunnelPort : 57000)
+          out.push({
+            entryId: `srtp:${c.public_key}`,
+            name: `${srv.name} — ${c.label}`, provider: 'srtp' as const,
+            peer: `${srv.host}:${port}`, link: buildSrtpLink(c, srv.host, port), serverName: srv.name
+          })
+        }
+      } catch { /* server unreachable: skip it */ }
+      try {
+        const r = await api.srtpAdmin({ ...base, action: 'panel.clients', webUser: srv.webUser, webPassword: srv.webPassword })
+        for (const a of (r.accounts ?? [])) {
+          const port = csqttPort || (srv.type === 'csqtt' && srv.tunnelPort ? srv.tunnelPort : 46000)
+          out.push({
+            entryId: `csqtt:${a.ip || a.name}:${a.name}`,
+            name: `${srv.name} — ${a.name || a.ip}`, provider: 'csqtt' as const,
+            peer: `${srv.host}:${port}`, link: a.link, serverName: srv.name
+          })
+        }
+      } catch { /* no CSQTT panel on this server: skip */ }
+    }
+    setCandidates(out)
+    setChecked(new Set(preselect ?? []))
+    setMultiBusy(false)
+    if (!out.length) notify('Клиенты не найдены', 'Проверьте, что серверы доступны по SSH и на них есть клиенты SRTP/CSQTT.', 'err')
+  }
+
+  const generateMulti = async () => {
+    const entries: SubscriptionEntry[] = candidates
+      .filter(c => checked.has(c.entryId))
+      .map(c => ({
+        id: c.entryId, name: c.name, provider: c.provider, peer: c.peer, link: c.link,
+        // Explicit DION bootstrap for every entry — crucial for CSQTT, whose
+        // raw csqtt:// link itself carries no turn marker.
+        turn: 'dion:auto', useDION: true
+      }))
+    if (!entries.length) { notify('Ничего не выбрано', 'Отметьте хотя бы одного клиента.', 'err'); return }
+    if (!multiName.trim()) { notify('Укажите название мультиссылки', undefined, 'err'); return }
+    const existing = multiEditId ? ownerSubs.find(o => o.id === multiEditId) : undefined
+    const hostId = existing?.hostServerId ?? multiHostId
+    const token = existing?.token ?? multiToken
+    if (!hostId) { notify('Нет сервера для публикации', 'Добавьте сервер во вкладке «Сервер».', 'err'); return }
+    setMultiBusy(true)
+    try {
+      const payload = JSON.stringify({ version: 1, name: multiName.trim(), updatedAt: Date.now(), servers: entries })
+      const pub = await api.publishSubscription(hostId, token, 18080, payload)
+      const record: OwnerSubscription = {
+        id: existing?.id ?? `sub_${Date.now().toString(36)}`,
+        name: multiName.trim(), token, hostServerId: hostId,
+        host: servers.find(s => s.id === hostId)?.host ?? existing?.host ?? '',
+        url: pub.url, entryIds: entries.map(e => e.id), updatedAt: Date.now()
+      }
+      await api.saveOwnerSubscription(record)
+      await navigator.clipboard.writeText(pub.url)
+      setMultiEditId(record.id)
+      await loadOwnerSubs()
+      notify(existing ? 'Мультиссылка обновлена' : 'Мультиссылка сгенерирована',
+        `${pub.url} · ${entries.length} серверов (ссылка скопирована)`, 'ok')
+    } catch (e) { notify('Не удалось опубликовать мультиссылку', String(e), 'err') }
+    finally { setMultiBusy(false) }
+  }
+
+  const editMulti = (o: OwnerSubscription) => {
+    setMultiEditId(o.id); setMultiName(o.name); setMultiToken(o.token); setMultiHostId(o.hostServerId)
+    setCandidates([]); setChecked(new Set(o.entryIds))
+    loadCandidates(o.entryIds)
+  }
+
+  const deleteMulti = async (o: OwnerSubscription) => {
+    if (!confirm(`Удалить мультиссылку «${o.name}»? Файл подписки на сервере будет удалён, а у пользователей профили этой мультиссылки исчезнут при обновлении.`)) return
+    try { await api.unpublishSubscription(o.hostServerId, o.token) } catch { /* file may already be gone */ }
+    await api.deleteOwnerSubscription(o.id)
+    if (multiEditId === o.id) resetMulti()
+    await loadOwnerSubs()
+    notify('Мультиссылка удалена', o.name, 'ok')
+  }
+
   const cfield = (key: keyof ServerConfig, label: string, mono = false, type = 'text') => (
     <div className="field" key={key}>
       <label>{label}</label>
@@ -288,6 +432,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
         <div><h1 className="view-title">Сервер</h1><div className="view-desc">Развёртывание и управление клиентами на вашем VPS</div></div>
         <div className="flex">
           <button className="btn btn-sm" onClick={refresh}><IconRefresh size={15} />Обновить</button>
+          <button className="btn btn-sm" onClick={openMulti} title="Единая ссылка на несколько серверов для пользователей"><IconBolt size={15} />Мультиссылка</button>
           <button className="btn btn-primary" onClick={() => setEditing(blankServer())}><IconPlus size={16} />Добавить сервер</button>
         </div>
       </div>
@@ -349,13 +494,21 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
                         {ports == null ? '…' : ports.srtpInstalled ? 'установлен' : 'не установлен'}</div>
                       <div className="stat-foot">
                         {ports?.srtp ? `UDP ${ports.srtp}` : 'порт не найден'}{ports?.srtpState ? ` · ${ports.srtpState}` : ''}
-                      </div></div>
+                      </div>
+                      <button className="btn btn-sm" style={{ marginTop: 8 }} disabled={busy || !ports?.srtpInstalled}
+                        onClick={() => restartService('srtp')} title="Перезапустить сервис vbridge-srtp на сервере (systemctl restart)">
+                        Перезапустить
+                      </button></div>
                     <div className="stat"><div className="stat-label">CSQTT</div>
                       <div className={'stat-value ' + (ports?.csqttInstalled ? 'text-green' : 'text-muted')}>
                         {ports == null ? '…' : ports.csqttInstalled ? 'установлен' : 'не установлен'}</div>
                       <div className="stat-foot">
                         {ports?.csqtt ? `UDP ${ports.csqtt}` : 'порт не найден'}{ports?.csqttState ? ` · ${ports.csqttState}` : ''}
-                      </div></div>
+                      </div>
+                      <button className="btn btn-sm" style={{ marginTop: 8 }} disabled={busy || !ports?.csqttInstalled}
+                        onClick={() => restartService('csqtt')} title="Перезапустить сервис vbridge-csqtt на сервере (systemctl restart)">
+                        Перезапустить
+                      </button></div>
                     <div className="stat"><div className="stat-label">Клиентов SRTP</div>
                       <div className="stat-value accent">{live?.installed ? live.clients : '—'}</div></div>
                     <div className="stat"><div className="stat-label">Адрес</div>
@@ -602,6 +755,110 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
             <div className="modal-foot">
               <button className="btn" onClick={() => setPanelOpen(false)}>Закрыть</button>
               <button className="btn btn-primary" onClick={savePanel}>Сохранить</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {multiOpen && (
+        <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setMultiOpen(false) }}>
+          <div className="modal" style={{ width: 'min(760px, calc(100vw - 60px))' }}>
+            <div className="modal-head"><div className="modal-title">Мультиссылки</div>
+              <button className="icon-btn" onClick={() => setMultiOpen(false)}><IconClose /></button></div>
+            <p className="card-sub" style={{ lineHeight: 1.6 }}>
+              Мультиссылка — единый URL подписки на несколько серверов. Пользователь добавляет ссылку
+              один раз и получает доступный в ней список серверов. При изменении состава подписки или
+              адреса сервера данные пользователя обновляются автоматически при запуске приложения
+              либо по кнопке «Обновить мультиссылки». Для каждого пользователя создаётся отдельная
+              ссылка с собственным токеном и набором серверов.
+            </p>
+
+            {ownerSubs.length > 0 && (
+              <>
+                <div className="card-title" style={{ marginTop: 14 }}>Ваши мультиссылки</div>
+                <div className="list">
+                  {ownerSubs.map(o => (
+                    <div className="list-item" key={o.id}>
+                      <div className="item-icon" style={{ color: 'var(--green)' }}><IconBolt size={16} /></div>
+                      <div className="item-main">
+                        <div className="item-name">{o.name}</div>
+                        <div className="item-meta mono" style={{ wordBreak: 'break-all' }}>{o.url}</div>
+                        <div className="item-meta">{o.entryIds.length} серверов · обновлено {new Date(o.updatedAt).toLocaleString('ru-RU')}</div>
+                      </div>
+                      <button className="btn btn-sm" onClick={() => copyText(o.url, 'Мультиссылка')}>Копировать</button>
+                      <button className="btn btn-sm" onClick={() => editMulti(o)}>Изменить</button>
+                      <button className="icon-btn danger" title="Удалить мультиссылку" onClick={() => deleteMulti(o)}><IconTrash size={15} /></button>
+                    </div>
+                  ))}
+                </div>
+                <div className="divider" />
+              </>
+            )}
+
+            <div className="card-title">{multiEditId ? 'Редактировать: ' + multiName : 'Новая мультиссылка'}</div>
+            <div className="row">
+              <div className="field">
+                <label>Имя</label>
+                <input className="input" value={multiName}
+                  onChange={e => setMultiName(e.target.value)} />
+              </div>
+              <div className="field">
+                <label>Хостить файл подписки на сервере</label>
+                <select className="select" value={multiHostId} disabled={!!multiEditId}
+                  onChange={e => setMultiHostId(e.target.value)}>
+                  {servers.length === 0 && <option value="">Нет серверов</option>}
+                  {servers.map(s => <option key={s.id} value={s.id}>{s.name} ({s.host})</option>)}
+                </select>
+              </div>
+            </div>
+            <div className="hint" style={{ lineHeight: 1.6 }}>
+              Публикуется на выбранном VPS в виде файла подписки (служба <span className="mono">letstune-sub</span>, порт 18080).
+              URL вида <span className="mono">http://IP:18080/токен.json</span> — секретный: кто его знает, тот скачает ключи клиентов из этой ссылки.
+            </div>
+            <div className="hint" style={{ lineHeight: 1.6, color: 'var(--amber)', marginTop: 8 }}>
+              <b>Важно:</b> для каждого пользователя и каждого его устройства создавайте отдельный клиентский профиль
+              (SRTP — отдельный ключ и IP, CSQTT — отдельный аккаунт панели). Один и тот же профиль
+              нельзя выдавать нескольким пользователям: одновременное подключение с одного профиля не будет работать.
+            </div>
+
+            <div className="flex" style={{ margin: '14px 0 10px' }}>
+              <button className="btn btn-sm" disabled={multiBusy || servers.length === 0}
+                onClick={() => loadCandidates(multiEditId ? ownerSubs.find(o => o.id === multiEditId)?.entryIds ?? [] : undefined)}>
+                <IconRefresh size={14} />Загрузить клиентов со всех серверов
+              </button>
+              {candidates.length > 0 && <span className="hint">Найдено: {candidates.length} · выбрано: {checked.size}</span>}
+            </div>
+
+            {candidates.length > 0 && (
+              <div className="list" style={{ maxHeight: 300, overflowY: 'auto' }}>
+                {candidates.map(c => (
+                  <label className="list-item" key={c.entryId + '|' + c.name} style={{ cursor: 'pointer' }}>
+                    <input type="checkbox" checked={checked.has(c.entryId)}
+                      onChange={e => setChecked(prev => {
+                        const next = new Set(prev)
+                        if (e.target.checked) next.add(c.entryId); else next.delete(c.entryId)
+                        return next
+                      })} />
+                    <div className="item-main">
+                      <div className="item-name">{c.name}</div>
+                      <div className="item-meta mono">{c.peer}</div>
+                    </div>
+                    {ownerSubs.some(o => o.id !== multiEditId && o.entryIds.includes(c.entryId)) && (
+                      <span className="badge wg" title="Этот клиент уже включён в другую мультиссылку. Один профиль нельзя использовать у нескольких пользователей — создайте отдельный клиент.">уже используется</span>
+                    )}
+                    <span className={'badge ' + c.provider}>{c.provider}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setMultiOpen(false)}>Закрыть</button>
+              {multiEditId && <button className="btn" disabled={multiBusy} onClick={resetMulti}>Новая мультиссылка</button>}
+              <button className="btn btn-primary" disabled={multiBusy || checked.size === 0 || !multiName.trim() || !multiHostId}
+                onClick={generateMulti}>
+                {multiBusy ? 'Публикуется…' : multiEditId ? 'Обновить мультиссылку' : 'Сгенерировать мультиссылку'}
+              </button>
             </div>
           </div>
         </div>

@@ -27,8 +27,60 @@ export interface VpnProfile {
   clientId?: string
   streamLimit?: number
   validityDays?: number
+  /** Subscription (multilink) this profile came from, if any. */
+  subId?: string
+  subEntryId?: string
   createdAt?: number
   updatedAt?: number
+}
+
+/** One server inside a subscription (multilink) payload. */
+export interface SubscriptionEntry {
+  id: string
+  name: string
+  provider: 'srtp' | 'csqtt'
+  peer?: string
+  /** vbridge:// link (SRTP) or raw csqtt:// link (CSQTT). */
+  link: string
+  /** DION bootstrap marker ('dion:auto'); CSQTT raw links carry no turn. */
+  turn?: string
+  useDION?: boolean
+}
+
+export interface SubscriptionPayload {
+  version: number
+  name?: string
+  updatedAt: number
+  servers: SubscriptionEntry[]
+}
+
+/** A subscription URL imported on a friend's machine. */
+export interface StoredSubscription {
+  id: string
+  url: string
+  name: string
+  updatedAt?: number
+  lastSyncAt?: number
+  entryIds: string[]
+}
+
+export interface SubscriptionSyncResult {
+  subscription: StoredSubscription
+  added: number
+  updated: number
+  removed: number
+}
+
+/** A multilink published from this (owner) machine onto one of the VPSs. */
+export interface OwnerSubscription {
+  id: string
+  name: string
+  token: string
+  hostServerId: string
+  host: string
+  url: string
+  entryIds: string[]
+  updatedAt: number
 }
 
 export interface ConnectionStatus {
@@ -148,6 +200,7 @@ export interface SrtpAdminResult {
   csqtt_port?: number
   srtp_state?: string
   csqtt_state?: string
+  state?: string
   srtp_installed?: boolean
   csqtt_installed?: boolean
   web_port?: number
@@ -157,13 +210,19 @@ export interface SrtpAdminResult {
 }
 
 export interface SrtpAdminRequest {
-  action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients'
+  action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients' | 'sub.publish' | 'sub.delete' | 'restart'
   host: string
   port: number
   user?: string
   password: string
   label?: string
   clientId?: string
+  /** Subscription actions: file token, HTTP port and JSON payload. */
+  token?: string
+  subPort?: number
+  payload?: string
+  webUser?: string
+  webPassword?: string
 }
 
 export interface AuthState {
@@ -193,6 +252,19 @@ export interface VBridgeApi {
   importLink(link: string): Promise<VpnProfile>
   importFile(path: string): Promise<VpnProfile[]>
   exportLink(profileId: string): Promise<string>
+
+  importSubscription(url: string): Promise<SubscriptionSyncResult>
+  refreshSubscriptions(id?: string): Promise<SubscriptionSyncResult[]>
+  listSubscriptions(): Promise<StoredSubscription[]>
+  deleteSubscription(id: string): Promise<void>
+  /** ICMP availability check, keyed by host; null when unreachable. */
+  pingHosts(targets: string[]): Promise<Record<string, number | null>>
+
+  listOwnerSubscriptions(): Promise<OwnerSubscription[]>
+  saveOwnerSubscription(sub: OwnerSubscription): Promise<void>
+  deleteOwnerSubscription(id: string): Promise<void>
+  publishSubscription(serverId: string, token: string, subPort: number, payload: string): Promise<{ url: string }>
+  unpublishSubscription(serverId: string, token: string): Promise<void>
 
   getSplit(): Promise<SplitConfig>
   saveSplit(config: SplitConfig): Promise<void>
