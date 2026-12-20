@@ -45,12 +45,15 @@ export interface SubscriptionEntry {
   /** DION bootstrap marker ('dion:auto'); CSQTT raw links carry no turn. */
   turn?: string
   useDION?: boolean
+  /** API-side filtering: disabled entries are not served to users. */
+  enabled?: boolean
 }
 
 export interface SubscriptionPayload {
   version: number
   name?: string
   updatedAt: number
+  expiresAt?: number
   servers: SubscriptionEntry[]
 }
 
@@ -81,6 +84,10 @@ export interface OwnerSubscription {
   url: string
   entryIds: string[]
   updatedAt: number
+  /** Absolute expiry (epoch ms) enforced by the subscription API, if set. */
+  expiresAt?: number
+  /** Preset chosen in the UI (days; 0/undefined = never). */
+  expiresDays?: number
 }
 
 export interface ConnectionStatus {

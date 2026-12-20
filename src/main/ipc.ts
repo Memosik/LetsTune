@@ -205,6 +205,7 @@ export function registerIpc(onTray: () => void) {
     } catch (e) {
       throw new Error(`Подписка недоступна: ${String(e)}`)
     } finally { clearTimeout(timer) }
+    if (res.status === 410) throw new Error('Срок действия мультиссылки истёк: подписка отозвана по истечении срока.')
     if (!res.ok) throw new Error(`Подписка недоступна (HTTP ${res.status})`)
     let json: unknown
     try { json = JSON.parse(await res.text()) } catch { throw new Error('Подписка вернула не JSON') }
@@ -224,13 +225,15 @@ export function registerIpc(onTray: () => void) {
         id, name: String(r.name ?? 'Сервер'), provider,
         peer: r.peer ? String(r.peer) : undefined, link,
         turn: r.turn ? String(r.turn) : undefined,
-        useDION: r.useDION === true || String(r.turn ?? '') === 'dion:auto' ? true : undefined
+        useDION: r.useDION === true || String(r.turn ?? '') === 'dion:auto' ? true : undefined,
+        enabled: r.enabled === false ? false : undefined
       })
     }
     return {
       version: 1,
       name: typeof root.name === 'string' ? root.name : undefined,
       updatedAt: typeof root.updatedAt === 'number' ? root.updatedAt : Date.now(),
+      expiresAt: typeof root.expiresAt === 'number' ? root.expiresAt : undefined,
       servers
     }
   }
@@ -365,7 +368,7 @@ export function registerIpc(onTray: () => void) {
       action: 'sub.publish', host: s.host, port: Number(s.sshPort) || 22,
       user: s.sshUser || 'root', password: s.sshPassword ?? '', token, subPort: port, payload
     })
-    return { url: `http://${s.host}:${port}/${token}.json` }
+    return { url: `http://${s.host}:${port}/sub/${token}` }
   })
   ipcMain.handle('sub:unpublish', async (_e, serverId: string, token: string) => {
     const s = getServers().find(x => x.id === serverId)

@@ -32,6 +32,9 @@ var deployScript string
 //go:embed csqtt-deploy.sh
 var csqttDeployScript string
 
+//go:embed subserver.py
+var subServerScript string
+
 type srtpAdminRequest struct {
 	Action    string `json:"action"` // list | create | delete | tune | deploy | detect
 	Kind      string `json:"kind"`   // deploy: srtp | csqtt
@@ -398,10 +401,10 @@ systemctl restart vbridge-csqtt
 printf '{"ok":true,"message":"Доступ к панели обновлён"}\n'
 `, ub, pb)
 	case "sub.publish":
-		// Publish a multilink (subscription JSON) onto this VPS: a static file
-		// under /opt/letstune-sub served by a tiny python3 http.server unit.
-		// The token in the file name is the capability (unguessable), like
-		// Happ/3X-UI subscription URLs.
+		// Publish a multilink into the central store on this VPS; the
+		// letstune-sub API server serves it dynamically at /sub/<token>
+		// (legacy /<token>.json URLs keep working from the same store).
+		// The token is the capability (128-bit unguessable), like Happ URLs.
 		if !validSubToken(req.Token) {
 			return nil, fmt.Errorf("неверный токен подписки")
 		}
@@ -413,7 +416,7 @@ printf '{"ok":true,"message":"Доступ к панели обновлён"}\n'
 			subPort = 18080
 		}
 		payloadB64 := base64.StdEncoding.EncodeToString([]byte(req.Payload))
-		filePath := shellQuote("/opt/letstune-sub/" + req.Token + ".json")
+		serverB64 := base64.StdEncoding.EncodeToString([]byte(subServerScript))
 		command = fmt.Sprintf(`set -e
 printf 'DPkg::Lock::Timeout "180";\n' > /tmp/lt-apt.conf
 export APT_CONFIG=/tmp/lt-apt.conf
@@ -426,17 +429,38 @@ if ss -ltnp 2>/dev/null | grep -q ":$PORT " && ! systemctl is-active --quiet let
   echo "ОШИБКА: TCP-порт $PORT уже занят другим сервисом:"; ss -ltnp | grep ":$PORT "; exit 1
 fi
 mkdir -p /opt/letstune-sub
-printf '%%s' '%s' | base64 -d > %s
-chmod 644 %s
+printf '%%s' '%s' | base64 -d > /opt/letstune-sub/server.py
+chmod 755 /opt/letstune-sub/server.py
+TOKEN=%s PAYLOAD_B64=%s python3 - <<'PY'
+import base64, json, os
+d = '/opt/letstune-sub'
+os.makedirs(d, exist_ok=True)
+p = os.path.join(d, 'subscriptions.json')
+store = {}
+try:
+    data = json.load(open(p, encoding='utf-8'))
+    if isinstance(data, dict):
+        store = data
+except Exception:
+    pass
+payload = json.loads(base64.b64decode(os.environ['PAYLOAD_B64']))
+tok = os.environ['TOKEN']
+store[tok] = {'name': payload.get('name', ''), 'updatedAt': payload.get('updatedAt', 0), 'expiresAt': payload.get('expiresAt'), 'servers': payload.get('servers', [])}
+tmp = p + '.tmp'
+with open(tmp, 'w', encoding='utf-8') as f:
+    json.dump(store, f, ensure_ascii=False)
+os.replace(tmp, p)
+PY
 cat > /etc/systemd/system/letstune-sub.service <<'UNIT'
 [Unit]
-Description=LetsTune subscription (multilink) static server
+Description=LetsTune subscription (multilink) API server
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/python3 -m http.server %d --directory /opt/letstune-sub --bind 0.0.0.0
+ExecStart=/usr/bin/python3 /opt/letstune-sub/server.py %d
 Restart=always
 RestartSec=3
+Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=multi-user.target
@@ -446,13 +470,32 @@ systemctl enable letstune-sub >/dev/null 2>&1 || true
 systemctl restart letstune-sub
 sleep 1
 systemctl is-active --quiet letstune-sub || { echo 'ERROR: letstune-sub не запустился'; systemctl status letstune-sub --no-pager -l | tail -10; exit 1; }
+curl -fsS http://127.0.0.1:%d/health >/dev/null || { echo 'ERROR: API не отвечает на /health'; journalctl -u letstune-sub -n 20 --no-pager; exit 1; }
 printf '{"ok":true,"message":"OK"}'
-`, subPort, payloadB64, filePath, filePath, subPort)
+`, subPort, serverB64, shellQuote(req.Token), payloadB64, subPort, subPort)
 	case "sub.delete":
 		if !validSubToken(req.Token) {
 			return nil, fmt.Errorf("неверный токен подписки")
 		}
-		command = fmt.Sprintf("rm -f %s; printf '{\"ok\":true,\"message\":\"OK\"}'", shellQuote("/opt/letstune-sub/"+req.Token+".json"))
+		command = fmt.Sprintf(`TOKEN=%s python3 - <<'PY'
+import json, os
+p = '/opt/letstune-sub/subscriptions.json'
+store = {}
+try:
+    data = json.load(open(p, encoding='utf-8'))
+    if isinstance(data, dict):
+        store = data
+except Exception:
+    pass
+store.pop(os.environ['TOKEN'], None)
+tmp = p + '.tmp'
+with open(tmp, 'w', encoding='utf-8') as f:
+    json.dump(store, f, ensure_ascii=False)
+os.replace(tmp, p)
+PY
+rm -f %s
+printf '{"ok":true,"message":"OK"}'
+`, shellQuote(req.Token), shellQuote("/opt/letstune-sub/"+req.Token+".json"))
 	case "restart":
 		if req.Kind != "srtp" && req.Kind != "csqtt" {
 			return nil, fmt.Errorf("укажите протокол: srtp или csqtt")

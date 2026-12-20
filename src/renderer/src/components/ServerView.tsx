@@ -294,6 +294,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
   const [multiHostId, setMultiHostId] = useState('')
   const [multiToken, setMultiToken] = useState('')
   const [multiEditId, setMultiEditId] = useState<string | null>(null)
+  const [multiExpiresDays, setMultiExpiresDays] = useState(0)
   const [candidates, setCandidates] = useState<Candidate[]>([])
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [multiBusy, setMultiBusy] = useState(false)
@@ -306,7 +307,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
   }
 
   const resetMulti = () => {
-    setMultiEditId(null); setMultiName(''); setMultiToken(genToken())
+    setMultiEditId(null); setMultiName(''); setMultiToken(genToken()); setMultiExpiresDays(0)
     setCandidates([]); setChecked(new Set())
     setMultiHostId(current?.id ?? servers[0]?.id ?? '')
   }
@@ -383,13 +384,15 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     if (!hostId) { notify('Нет сервера для публикации', 'Добавьте сервер во вкладке «Сервер».', 'err'); return }
     setMultiBusy(true)
     try {
-      const payload = JSON.stringify({ version: 1, name: multiName.trim(), updatedAt: Date.now(), servers: entries })
+      const expiresAt = multiExpiresDays > 0 ? Date.now() + multiExpiresDays * 86400000 : undefined
+      const payload = JSON.stringify({ version: 1, name: multiName.trim(), updatedAt: Date.now(), ...(expiresAt ? { expiresAt } : {}), servers: entries })
       const pub = await api.publishSubscription(hostId, token, 18080, payload)
       const record: OwnerSubscription = {
         id: existing?.id ?? `sub_${Date.now().toString(36)}`,
         name: multiName.trim(), token, hostServerId: hostId,
         host: servers.find(s => s.id === hostId)?.host ?? existing?.host ?? '',
-        url: pub.url, entryIds: entries.map(e => e.id), updatedAt: Date.now()
+        url: pub.url, entryIds: entries.map(e => e.id), updatedAt: Date.now(),
+        expiresAt, expiresDays: multiExpiresDays || undefined
       }
       await api.saveOwnerSubscription(record)
       await navigator.clipboard.writeText(pub.url)
@@ -403,6 +406,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
 
   const editMulti = (o: OwnerSubscription) => {
     setMultiEditId(o.id); setMultiName(o.name); setMultiToken(o.token); setMultiHostId(o.hostServerId)
+    setMultiExpiresDays(o.expiresDays || 0)
     setCandidates([]); setChecked(new Set(o.entryIds))
     loadCandidates(o.entryIds)
   }
@@ -783,7 +787,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
                       <div className="item-main">
                         <div className="item-name">{o.name}</div>
                         <div className="item-meta mono" style={{ wordBreak: 'break-all' }}>{o.url}</div>
-                        <div className="item-meta">{o.entryIds.length} серверов · обновлено {new Date(o.updatedAt).toLocaleString('ru-RU')}</div>
+                        <div className="item-meta">{o.entryIds.length} серверов · обновлено {new Date(o.updatedAt).toLocaleString('ru-RU')}{o.expiresAt ? (o.expiresAt < Date.now() ? ' · срок истёк' : ` · действует до ${new Date(o.expiresAt).toLocaleDateString('ru-RU')}`) : ''}</div>
                       </div>
                       <button className="btn btn-sm" onClick={() => copyText(o.url, 'Мультиссылка')}>Копировать</button>
                       <button className="btn btn-sm" onClick={() => editMulti(o)}>Изменить</button>
@@ -811,9 +815,18 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
                 </select>
               </div>
             </div>
+            <div className="field" style={{ maxWidth: 340 }}>
+              <label>Срок действия ссылки (проверяется API на сервере)</label>
+              <select className="select" value={multiExpiresDays} onChange={e => setMultiExpiresDays(Number(e.target.value))}>
+                <option value={0}>Бессрочно</option>
+                <option value={30}>30 дней</option>
+                <option value={90}>90 дней</option>
+                <option value={365}>1 год</option>
+              </select>
+            </div>
             <div className="hint" style={{ lineHeight: 1.6 }}>
-              Публикуется на выбранном VPS в виде файла подписки (служба <span className="mono">letstune-sub</span>, порт 18080).
-              URL вида <span className="mono">http://IP:18080/токен.json</span> — секретный: кто его знает, тот скачает ключи клиентов из этой ссылки.
+              Публикуется на выбранном VPS (служба <span className="mono">letstune-sub</span>, порт 18080).
+              Подписка формируется API на сервере по адресу <span className="mono">http://IP:18080/sub/токен</span> (старый формат <span className="mono">/токен.json</span> продолжает работать). Ссылка секретная: кто её знает, тот скачает ключи клиентов из этой подписки.
             </div>
             <div className="hint" style={{ lineHeight: 1.6, color: 'var(--amber)', marginTop: 8 }}>
               <b>Важно:</b> для каждого пользователя и каждого его устройства создавайте отдельный клиентский профиль

@@ -209,7 +209,7 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
         <p className="card-sub">Поддерживаются форматы vbridge, csqtt, srtp и мультиссылки</p>
         <div className="grid-2">
           <div className="hint">
-            <b className="text-sm">http://…/&lt;token&gt;.json</b> — мультиссылка: несколько серверов по одной ссылке.<br />
+            <b className="text-sm">http://…/sub/&lt;token&gt;</b> — мультиссылка (API-подписка): несколько серверов по одной ссылке.<br />
             <b className="text-sm">vbridge://</b> — base64 JSON с параметрами TURN/WireGuard.<br />
             <b className="text-sm">csqtt://</b> — зашифрованная ссылка CSQTT 2.5.
           </div>
@@ -278,7 +278,7 @@ export default function ProfilesView({ profiles, selectedId, notify, onRefresh, 
             <div className="field">
               <label>Ссылка</label>
               <textarea className="textarea" value={importText} onChange={e => setImportText(e.target.value)}
-                placeholder={'http://203.0.113.10:18080/токен.json\nили vbridge://eyJ0dXJuIjoiLi4uIn0='} />
+                placeholder={'http://203.0.113.10:18080/sub/токен\nили vbridge://eyJ0dXJuIjoiLi4uIn0='} />
             </div>
             <div className="flex" style={{ marginTop: 4 }}>
               <button className="btn btn-sm" onClick={async () => {
