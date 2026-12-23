@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type { OwnerSubscription, ServerConfig, SubscriptionEntry, SrtpClient } from '../../../shared/types'
 import { api } from '../api'
 import type { Toast } from '../App'
@@ -21,7 +21,7 @@ const fmtTraffic = (n: number): string =>
     : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} МБ`
       : `${Math.round(n / 1024)} КБ`
 
-export default function ServerView({ notify }: { notify: (t: string, d?: string, k?: Toast['kind']) => void }) {
+function ServerView({ notify }: { notify: (t: string, d?: string, k?: Toast['kind']) => void }) {
   const [servers, setServers] = useState<ServerConfig[]>([])
   const [selected, setSelected] = useState<string | null>(null)
   const [editing, setEditing] = useState<ServerConfig | null>(null)
@@ -78,14 +78,24 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
 
   const [reloadKey, setReloadKey] = useState(0)
 
+  const currentRef = useRef<ServerConfig | undefined>(undefined)
+  const adoptedRef = useRef<Set<string>>(new Set())
+  useEffect(() => { currentRef.current = current }, [current])
+
   // One SSH round-trip per server selection (not per tab switch): clients,
-  // ports and service states together.
+  // ports and service states together. Deps exclude the `servers` array
+  // identity (it changes on every refresh) so this does not loop SSH calls
+  // and churn re-renders while the user types in the edit modal.
   useEffect(() => {
-    if (!current) { setLive(null); setPorts(null); setClients([]); return }
+    const cur = currentRef.current
+    if (!cur) { setLive(null); setPorts(null); setClients([]); return }
     let cancelled = false
     setLive(null)
     setPorts(null)
-    admin('info')
+    api.srtpAdmin({
+      action: 'info', host: cur.host, port: cur.sshPort,
+      user: cur.sshUser || 'root', password: cur.sshPassword ?? ''
+    })
       .then(r => {
         if (cancelled) return
         setLive({ installed: !!r.srtp_installed, clients: (r.clients ?? []).length })
@@ -96,19 +106,19 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
         })
         setClients(r.clients ?? [])
         // Adopt credentials the server itself reports, so the CSQTT panel
-        // opens without typing them.
-        if ((r.web_user && !current.webUser) || (r.web_password && !current.webPassword) || (r.web_port && !current.webPort)) {
+        // opens without typing them (once per server).
+        if (!adoptedRef.current.has(cur.id) && ((r.web_user && !cur.webUser) || (r.web_password && !cur.webPassword) || (r.web_port && !cur.webPort))) {
           api.saveServer({
-            ...current,
-            webUser: current.webUser || r.web_user,
-            webPassword: current.webPassword || r.web_password,
-            webPort: current.webPort || r.web_port
-          }).then(refresh).catch(() => {})
+            ...cur,
+            webUser: cur.webUser || r.web_user,
+            webPassword: cur.webPassword || r.web_password,
+            webPort: cur.webPort || r.web_port
+          }).then(() => { adoptedRef.current.add(cur.id); refresh() }).catch(() => {})
         }
       })
       .catch(e => { if (!cancelled) setLive({ installed: false, clients: 0, error: String(e) }) })
     return () => { cancelled = true }
-  }, [selected, servers, reloadKey])
+  }, [selected, current?.id, reloadKey])
 
   const restartService = async (kind: 'srtp' | 'csqtt') => {
     if (!current) return
@@ -300,6 +310,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
   const [candidates, setCandidates] = useState<Candidate[]>([])
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [multiBusy, setMultiBusy] = useState(false)
+  const [multiLoading, setMultiLoading] = useState(false)
 
   const genToken = () => Array.from(crypto.getRandomValues(new Uint8Array(16)))
     .map(b => b.toString(16).padStart(2, '0')).join('')
@@ -370,7 +381,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
   }
 
   const loadCandidates = async (preselect?: string[]) => {
-    setMultiBusy(true)
+    setMultiLoading(true)
     const out: Candidate[] = []
     for (const srv of servers) {
       const base = { host: srv.host, port: srv.sshPort, user: srv.sshUser || 'root', password: srv.sshPassword ?? '' }
@@ -403,7 +414,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     }
     setCandidates(out)
     setChecked(new Set(preselect ?? []))
-    setMultiBusy(false)
+    setMultiLoading(false)
     if (!out.length) notify('Клиенты не найдены', 'Проверьте, что серверы доступны по SSH и на них есть клиенты SRTP/CSQTT.', 'err')
   }
 
@@ -883,13 +894,14 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
             </div>
 
             <div className="flex" style={{ margin: '14px 0 10px' }}>
-              <button className="btn btn-sm" disabled={multiBusy || servers.length === 0}
+              <button className="btn btn-sm" disabled={multiBusy || multiLoading || servers.length === 0}
                 onClick={() => loadCandidates(multiEditId ? ownerSubs.find(o => o.id === multiEditId)?.entryIds ?? [] : undefined)}>
                 <IconRefresh size={14} />Загрузить клиентов со всех серверов
               </button>
               {candidates.length > 0 && <span className="hint">Найдено: {candidates.length} · выбрано: {checked.size}</span>}
             </div>
 
+            {multiLoading && <div className="hint" style={{ marginBottom: 8 }}>Загружаю клиентов с серверов…</div>}
             {candidates.length > 0 && (
               <div className="list" style={{ maxHeight: 300, overflowY: 'auto' }}>
                 {candidates.map(c => (
@@ -915,10 +927,10 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
 
             <div className="modal-foot">
               <button className="btn" onClick={() => setMultiOpen(false)}>Закрыть</button>
-              {multiEditId && <button className="btn" disabled={multiBusy} onClick={resetMulti}>Новая мультиссылка</button>}
-              <button className="btn btn-primary" disabled={multiBusy || checked.size === 0 || !multiName.trim() || !multiHostId}
+              {multiEditId && <button className="btn" disabled={multiBusy || multiLoading} onClick={resetMulti}>Новая мультиссылка</button>}
+              <button className="btn btn-primary" disabled={multiBusy || multiLoading || checked.size === 0 || !multiName.trim() || !multiHostId}
                 onClick={generateMulti}>
-                {multiBusy ? 'Публикуется…' : multiEditId ? 'Обновить мультиссылку' : 'Сгенерировать мультиссылку'}
+                {multiBusy ? 'Публикуется…' : multiLoading ? 'Загрузка…' : multiEditId ? 'Обновить мультиссылку' : 'Сгенерировать мультиссылку'}
               </button>
             </div>
           </div>
@@ -927,3 +939,5 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     </>
   )
 }
+
+export default memo(ServerView)

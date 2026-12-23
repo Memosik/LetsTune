@@ -1,6 +1,6 @@
 {
   "name": "letstune",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "LetsTune - VPN client for Windows (CSQTT / SRTP via DION)",
   "main": "./out/main/index.js",
   "author": "VBridge Desktop contributors",

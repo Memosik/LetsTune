@@ -17,6 +17,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,13 +90,19 @@ printf 'DPkg::Lock::Timeout "180";\n' > /tmp/lt-apt.conf
 export APT_CONFIG=/tmp/lt-apt.conf
 export DEBIAN_FRONTEND=noninteractive
 # A previous interrupted apt run leaves dpkg half-configured (exit 100).
+systemctl stop unattended-upgrades >/dev/null 2>&1 || true
+for _ in $(seq 1 90); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; sleep 5; done
 dpkg --configure -a >/dev/null 2>&1 || true
 apt-get -f install -y -qq >/dev/null 2>&1 || true
-# Refuse to install if the SRTP port is held by something else.
+# Pick a free SRTP port pair instead of failing when the requested one is busy.
 PORT=%d
-if ss -lunp 2>/dev/null | grep -q ":$PORT " && ! systemctl is-active --quiet vbridge-srtp; then
-  echo "ОШИБКА: UDP-порт $PORT уже занят другим сервисом:"; ss -lunp | grep ":$PORT "; exit 1
+WGPORT=$((PORT + 1))
+if ! systemctl is-active --quiet vbridge-srtp; then
+  while ss -lunp 2>/dev/null | grep -q ":$PORT "; do echo "Порт UDP $PORT занят, беру следующий свободный"; PORT=$((PORT + 1)); done
+  WGPORT=$((PORT + 1))
+  while ss -lunp 2>/dev/null | grep -q ":$WGPORT "; do WGPORT=$((WGPORT + 1)); done
 fi
+echo "SRTP: DTLS UDP $PORT, WG loopback $WGPORT"
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
   URL='%s'; SHA='%s'
@@ -107,8 +115,9 @@ echo "$SHA  /tmp/srtp-server" | sha256sum -c -
 printf '%%s' '%s' | base64 -d > /tmp/srtp-deploy.sh
 chmod +x /tmp/srtp-deploy.sh
 %s
-SRTP_PUBLIC_HOST=%s bash /tmp/srtp-deploy.sh %s
+SRTP_PUBLIC_HOST=%s SRTP_DTLS_PORT=$PORT SRTP_WG_PORT=$WGPORT bash /tmp/srtp-deploy.sh %s
 systemctl is-active --quiet vbridge-srtp || { echo 'ERROR: vbridge-srtp не запустился после установки'; systemctl status vbridge-srtp --no-pager -l | tail -15; exit 1; }
+systemctl start unattended-upgrades >/dev/null 2>&1 || true
 `, port, srtpReleaseArm64, srtpSHA256Arm64, srtpReleaseAmd64, srtpSHA256Amd64,
 		payload, pre, shellQuote(req.Host), action)
 }
@@ -152,6 +161,35 @@ func csqttDeployCommand(client *ssh.Client, req srtpAdminRequest) (string, []byt
 	if web == 0 {
 		web = 46002
 	}
+	// Pick free ports when the requested ones are busy (unless CSQTT already runs).
+	if probeSess, perr := client.NewSession(); perr == nil {
+		if pout, oerr := probeSess.Output("systemctl is-active vbridge-csqtt 2>/dev/null; echo ---UDP---; ss -lunp 2>/dev/null; echo ---TCP---; ss -ltnp 2>/dev/null"); oerr == nil {
+			lines := strings.Split(string(pout), "\n")
+			if len(lines) > 0 && strings.TrimSpace(lines[0]) != "active" {
+				occupied := map[int]bool{}
+				for _, ln := range lines[1:] {
+					for _, m := range regexp.MustCompile(`:(\d+)\b`).FindAllStringSubmatch(ln, -1) {
+						if n, aerr := strconv.Atoi(m[1]); aerr == nil {
+							occupied[n] = true
+						}
+					}
+				}
+				freePort := func(start int) int {
+					p := start
+					for occupied[p] || p == req.Port {
+						p++
+					}
+					return p
+				}
+				peer = freePort(peer)
+				web = freePort(web)
+				if web == peer {
+					web = freePort(web + 1)
+				}
+			}
+		}
+		probeSess.Close()
+	}
 	if peer == web || peer == req.Port || web == req.Port {
 		return "", nil, fmt.Errorf("порты туннеля, панели и SSH должны различаться (SSH %d)", req.Port)
 	}
@@ -189,14 +227,11 @@ func csqttDeployCommand(client *ssh.Client, req srtpAdminRequest) (string, []byt
 printf 'DPkg::Lock::Timeout "180";\n' > /tmp/lt-apt.conf
 export APT_CONFIG=/tmp/lt-apt.conf
 export DEBIAN_FRONTEND=noninteractive
+systemctl stop unattended-upgrades >/dev/null 2>&1 || true
+for _ in $(seq 1 90); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; sleep 5; done
 dpkg --configure -a >/dev/null 2>&1 || true
 apt-get -f install -y -qq >/dev/null 2>&1 || true
-# Refuse to install if a CSQTT port is held by something else.
-for PORT in %d %d; do
-  if ss -lunp 2>/dev/null | grep -q ":$PORT " && ! systemctl is-active --quiet vbridge-csqtt; then
-    echo "ОШИБКА: порт $PORT уже занят другим сервисом:"; ss -lunp | grep ":$PORT "; exit 1
-  fi
-done
+echo "CSQTT: peer UDP %d, web TCP %d (свободные выбраны при деплое)"
 cat > /tmp/csqtt
 chmod 700 /tmp/csqtt
 printf '%%s' '%s' | base64 -d > /tmp/vbridge-csqtt-config.json
@@ -204,6 +239,7 @@ printf '%%s' '%s' | base64 -d > /tmp/csqtt-deploy.sh
 %s
 CSQTT_BINARY_SHA256=%s bash /tmp/csqtt-deploy.sh install
 systemctl is-active --quiet vbridge-csqtt || { echo 'ERROR: vbridge-csqtt не запустился после установки'; systemctl status vbridge-csqtt --no-pager -l | tail -15; exit 1; }
+systemctl start unattended-upgrades >/dev/null 2>&1 || true
 `, peer, web, cfgB64, scriptB64, pre, wantSHA)
 	return command, binary, nil
 }

@@ -71,7 +71,7 @@ export default function App() {
     const navigate = (e: Event) => setTab((e as CustomEvent<string>).detail as Tab)
     window.addEventListener('vbridge:navigate', navigate)
     const offs = [
-      api.onEvent('status', payload => setStatus(payload as ConnectionStatus)),
+      api.onEvent('status', payload => setStatus(prev => (JSON.stringify(prev) === JSON.stringify(payload) ? prev : payload as ConnectionStatus))),
       api.onEvent('log', payload => {
         const l = payload as LogEntry
         // Journal shows critical errors only.
@@ -83,7 +83,10 @@ export default function App() {
       api.onEvent('navigate', payload => setTab(payload as Tab))
     ]
     const poll = setInterval(async () => {
-      try { setStatus(await api.getStatus()) } catch { /* ignore */ }
+      try {
+        const s = await api.getStatus()
+        setStatus(prev => (JSON.stringify(prev) === JSON.stringify(s) ? prev : s))
+      } catch { /* ignore */ }
     }, 2000)
     return () => {
       offs.forEach(off => off())
