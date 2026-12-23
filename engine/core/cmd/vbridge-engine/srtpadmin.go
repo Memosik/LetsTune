@@ -400,6 +400,39 @@ PY
 systemctl restart vbridge-csqtt
 printf '{"ok":true,"message":"Доступ к панели обновлён"}\n'
 `, ub, pb)
+	case "sub.list":
+		// List multilinks stored on this VPS (central API store + legacy files),
+		// so another PC with this server added can load them on demand.
+		command = `python3 - <<'PY'
+import json, os
+d = '/opt/letstune-sub'
+store = {}
+try:
+    data = json.load(open(os.path.join(d, 'subscriptions.json'), encoding='utf-8'))
+    if isinstance(data, dict):
+        store = data
+except Exception:
+    pass
+try:
+    for name in os.listdir(d):
+        if name.endswith('.json') and name != 'subscriptions.json':
+            tok = name[:-5]
+            if tok and tok not in store:
+                try:
+                    payload = json.load(open(os.path.join(d, name), encoding='utf-8'))
+                    store[tok] = {'name': payload.get('name', ''), 'updatedAt': payload.get('updatedAt', 0), 'expiresAt': payload.get('expiresAt'), 'servers': payload.get('servers', [])}
+                except Exception:
+                    pass
+except Exception:
+    pass
+rows = []
+for tok, e in store.items():
+    if not isinstance(e, dict):
+        continue
+    servers = e.get('servers') or []
+    rows.append({'token': tok, 'name': e.get('name', ''), 'updatedAt': e.get('updatedAt', 0), 'expiresAt': e.get('expiresAt'), 'entryIds': [s.get('id') for s in servers if isinstance(s, dict) and s.get('id')], 'serversCount': len(servers)})
+print(json.dumps({'ok': True, 'message': 'OK', 'subscriptions': rows}, ensure_ascii=False))
+PY`
 	case "sub.publish":
 		// Publish a multilink into the central store on this VPS; the
 		// letstune-sub API server serves it dynamically at /sub/<token>

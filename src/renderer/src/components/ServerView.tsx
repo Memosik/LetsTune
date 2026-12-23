@@ -290,6 +290,8 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
   interface Candidate { entryId: string; name: string; provider: 'srtp' | 'csqtt'; peer: string; link: string; serverName: string }
   const [multiOpen, setMultiOpen] = useState(false)
   const [ownerSubs, setOwnerSubs] = useState<OwnerSubscription[]>([])
+  const [remoteSubs, setRemoteSubs] = useState<OwnerSubscription[]>([])
+  const [remoteLoading, setRemoteLoading] = useState(false)
   const [multiName, setMultiName] = useState('')
   const [multiHostId, setMultiHostId] = useState('')
   const [multiToken, setMultiToken] = useState('')
@@ -306,6 +308,43 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     try { setOwnerSubs(await api.listOwnerSubscriptions()) } catch { /* ignore */ }
   }
 
+  // Load multilinks stored on the configured servers (central subscription
+  // store), so a fresh PC that only has the server added shows them all.
+  const loadRemoteSubs = async () => {
+    if (!servers.length) return
+    setRemoteLoading(true)
+    const out: OwnerSubscription[] = []
+    for (const srv of servers) {
+      try {
+        const r = await api.srtpAdmin({
+          action: 'sub.list', host: srv.host, port: srv.sshPort,
+          user: srv.sshUser || 'root', password: srv.sshPassword ?? ''
+        })
+        for (const s of (r.subscriptions ?? [])) {
+          const remainingDays = s.expiresAt ? Math.ceil((s.expiresAt - Date.now()) / 86400000) : 0
+          out.push({
+            id: `remote:${srv.id}:${s.token}`,
+            name: s.name || 'Без названия',
+            token: s.token, hostServerId: srv.id, host: srv.host,
+            url: `http://${srv.host}:18080/sub/${s.token}`,
+            entryIds: s.entryIds ?? [],
+            updatedAt: s.updatedAt || 0,
+            expiresAt: s.expiresAt,
+            expiresDays: remainingDays <= 0 ? undefined : remainingDays <= 31 ? 30 : remainingDays <= 91 ? 90 : 365
+          })
+        }
+      } catch { /* server unreachable or no store yet: skip it */ }
+    }
+    setRemoteSubs(out)
+    setRemoteLoading(false)
+  }
+
+  // Local records win over their remote twins (same host + token shown once).
+  const mergedSubs: OwnerSubscription[] = [
+    ...ownerSubs,
+    ...remoteSubs.filter(r => !ownerSubs.some(o => o.hostServerId === r.hostServerId && o.token === r.token))
+  ]
+
   const resetMulti = () => {
     setMultiEditId(null); setMultiName(''); setMultiToken(genToken()); setMultiExpiresDays(0)
     setCandidates([]); setChecked(new Set())
@@ -316,6 +355,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     setMultiOpen(true)
     resetMulti()
     await loadOwnerSubs()
+    loadRemoteSubs()
   }
 
   const buildSrtpLink = (c: SrtpClient, host: string, port: number) => {
@@ -398,6 +438,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
       await navigator.clipboard.writeText(pub.url)
       setMultiEditId(record.id)
       await loadOwnerSubs()
+      loadRemoteSubs()
       notify(existing ? 'Мультиссылка обновлена' : 'Мультиссылка сгенерирована',
         `${pub.url} · ${entries.length} серверов (ссылка скопирована)`, 'ok')
     } catch (e) { notify('Не удалось опубликовать мультиссылку', String(e), 'err') }
@@ -417,6 +458,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
     await api.deleteOwnerSubscription(o.id)
     if (multiEditId === o.id) resetMulti()
     await loadOwnerSubs()
+    loadRemoteSubs()
     notify('Мультиссылка удалена', o.name, 'ok')
   }
 
@@ -777,17 +819,23 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
               ссылка с собственным токеном и набором серверов.
             </p>
 
-            {ownerSubs.length > 0 && (
+            <div className="flex" style={{ marginTop: 14, marginBottom: 4 }}>
+              <div className="card-title">Ваши мультиссылки</div>
+              <div className="spacer" />
+              <button className="btn btn-sm" disabled={remoteLoading} onClick={loadRemoteSubs} title="Подгрузить мультиссылки, хранящиеся на добавленных серверах">
+                <IconRefresh size={14} />{remoteLoading ? 'Загружаю с серверов…' : 'Загрузить с серверов'}
+              </button>
+            </div>
+            {mergedSubs.length > 0 && (
               <>
-                <div className="card-title" style={{ marginTop: 14 }}>Ваши мультиссылки</div>
                 <div className="list">
-                  {ownerSubs.map(o => (
+                  {mergedSubs.map(o => (
                     <div className="list-item" key={o.id}>
                       <div className="item-icon" style={{ color: 'var(--green)' }}><IconBolt size={16} /></div>
                       <div className="item-main">
                         <div className="item-name">{o.name}</div>
                         <div className="item-meta mono" style={{ wordBreak: 'break-all' }}>{o.url}</div>
-                        <div className="item-meta">{o.entryIds.length} серверов · обновлено {new Date(o.updatedAt).toLocaleString('ru-RU')}{o.expiresAt ? (o.expiresAt < Date.now() ? ' · срок истёк' : ` · действует до ${new Date(o.expiresAt).toLocaleDateString('ru-RU')}`) : ''}</div>
+                        <div className="item-meta">{o.host ? `${o.host} · ` : ''}{o.entryIds.length} серверов · обновлено {o.updatedAt ? new Date(o.updatedAt).toLocaleString('ru-RU') : '—'}{o.expiresAt ? (o.expiresAt < Date.now() ? ' · срок истёк' : ` · действует до ${new Date(o.expiresAt).toLocaleDateString('ru-RU')}`) : ''}</div>
                       </div>
                       <button className="btn btn-sm" onClick={() => copyText(o.url, 'Мультиссылка')}>Копировать</button>
                       <button className="btn btn-sm" onClick={() => editMulti(o)}>Изменить</button>
@@ -856,7 +904,7 @@ export default function ServerView({ notify }: { notify: (t: string, d?: string,
                       <div className="item-name">{c.name}</div>
                       <div className="item-meta mono">{c.peer}</div>
                     </div>
-                    {ownerSubs.some(o => o.id !== multiEditId && o.entryIds.includes(c.entryId)) && (
+                    {mergedSubs.some(o => o.id !== multiEditId && o.entryIds.includes(c.entryId)) && (
                       <span className="badge wg" title="Этот клиент уже включён в другую мультиссылку. Один профиль нельзя использовать у нескольких пользователей — создайте отдельный клиент.">уже используется</span>
                     )}
                     <span className={'badge ' + c.provider}>{c.provider}</span>

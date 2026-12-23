@@ -214,10 +214,11 @@ export interface SrtpAdminResult {
   web_user?: string
   web_password?: string
   accounts?: Array<{ name: string; ip: string; link: string; up: number; down: number; active: boolean }>
+  subscriptions?: Array<{ token: string; name: string; updatedAt?: number; expiresAt?: number; entryIds?: string[]; serversCount?: number }>
 }
 
 export interface SrtpAdminRequest {
-  action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients' | 'sub.publish' | 'sub.delete' | 'restart'
+  action: 'list' | 'create' | 'delete' | 'tune' | 'deploy' | 'detect' | 'panel' | 'info' | 'panel.clients' | 'sub.publish' | 'sub.delete' | 'sub.list' | 'restart'
   host: string
   port: number
   user?: string
